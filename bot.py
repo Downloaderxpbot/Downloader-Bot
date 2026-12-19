@@ -3363,7 +3363,7 @@ def _extract_diskwala_id(url: str) -> tuple[Optional[str], str]:
 
 
 def _load_diskwala_cookies() -> dict[str, str]:
-    """ACTIVE_COOKIES_FILE বা DISKWALA_COOKIE থেকে DiskWala সেশন কুকি লোড করে।"""
+    """ACTIVE_COOKIES_FILE বা DISKWALA_COOKIE থেকে আসল DiskWala অথেনটিকেশন কুকি লোড করে (গুগল অ্যানালিটিক্স বাদে)।"""
     out: dict[str, str] = {}
     env_ck = (os.environ.get("DISKWALA_COOKIE") or "").strip()
     if env_ck:
@@ -3378,8 +3378,10 @@ def _load_diskwala_cookies() -> dict[str, str]:
             for c in _parse_netscape_cookies(raw):
                 dom = (c.get("domain") or "").lower()
                 if any(k in dom for k in ("diskwala", "filecrush", "filesadda")):
-                    if c.get("name") and c.get("value"):
-                        out[c["name"]] = c["value"]
+                    nm = (c.get("name") or "").strip()
+                    val = (c.get("value") or "").strip()
+                    if nm and val and not nm.lower().startswith(("_ga", "_gid", "_gat", "g_state", "__cf_bm", "cookieconsent")):
+                        out[nm] = val
     return out
 
 
@@ -3456,12 +3458,16 @@ def _fallback_diskwala_extract(url: str) -> Optional[dict]:
         "Origin": "https://www.diskwala.com",
         "Referer": url,
     }
+    dw_jwt = dw_cookies.get("token") or dw_cookies.get("jwt") or dw_cookies.get("__Secure-token") or dw_cookies.get("access_token")
+    if dw_jwt:
+        hdrs["Authorization"] = f"Bearer {dw_jwt}"
 
     sess = requests.Session()
     if proxies:
         sess.proxies.update(proxies)
     for k, v in dw_cookies.items():
         sess.cookies.set(k, v)
+    sign_unauthorized = False
 
     try:
         # ১. শর্ট কোড (/c/<code> বা dskw.us/<code>) হলে আসল ফাইল আইডিতে রিজল্ভ করা
@@ -3520,6 +3526,9 @@ def _fallback_diskwala_extract(url: str) -> Optional[dict]:
             for sign_body in ({"id": item_id}, {"fileId": item_id}):
                 try:
                     rs = sess.post(f"{DISKWALA_API_BASE}/file/sign", json=sign_body, headers=hdrs, timeout=12)
+                    if rs.status_code == 401:
+                        sign_unauthorized = True
+                        break
                     if rs.status_code == 200:
                         media_url = _find_media_url_in_json(rs.json())
                         if media_url:
@@ -3602,17 +3611,17 @@ def _fallback_diskwala_extract(url: str) -> Optional[dict]:
             meta_lines.append(f"👤 <b>আপলোডার:</b> <code>{html.escape(uploader_name)}</code>")
         meta_block = "\n".join(meta_lines)
 
-        if not dw_cookies:
+        if not dw_cookies or sign_unauthorized:
             raise DomainNoticeError(
-                "🔒 <b>DiskWala ফাইল শনাক্ত হয়েছে, তবে ডাউনলোড লিংক লগইন/অ্যাপ-লকড!</b>\n\n"
+                "🔒 <b>DiskWala ফাইল শনাক্ত হয়েছে, তবে ডাউনলোড লিংক অ্যাপ/লগইন-লকড!</b>\n\n"
                 f"{meta_block}\n\n"
-                "⚠️ DiskWala সার্ভার লগইন সেশন (<code>/file/sign</code> → HTTP 401) ও অ্যাপ সিগনেচার (<code>x-dw-sig</code>) ছাড়া সরাসরি CDN ভিডিও ফাইল দেয় না।\n"
-                "💡 <b>সমাধান:</b> ব্রাউজারে <code>www.diskwala.com</code>-এ লগইন করে Cookie-Editor → Netscape ফরম্যাটে কুকিজ কপি করে এই চ্যাটে পেস্ট করে আবার চেষ্টা করুন (পাবলিক সাইনযোগ্য ফাইল হলে সরাসরি ডাউনলোড হবে)।"
+                "⚠️ DiskWala-এর ওয়েব API-তে অন্য আপলোডারের ভিডিওর সরাসরি ডাউনলোড লিংক দেওয়া হয় না—সব থার্ড-পার্টি ভিডিও CDN (<code>cdns3in.diskwala.com</code>) শুধু অফিসিয়াল Android/iOS অ্যাপের <b>PairIP + Google Play Integrity (<code>x-dw-sig</code>)</b> সিগনেচারে লক করা।\n\n"
+                "💡 <b>নোট:</b> এটি যদি আপনার নিজের আপলোড করা ফাইল হয়, তবে Chrome DevTools → Network → <code>udapi.diskwala.com</code> থেকে <code>token</code> কুকিজ (শুধু <code>www.diskwala.com</code>-এর <code>_ga</code> নয়) এক্সপোর্ট করে চ্যাটে দিলে ডাউনলোড হবে।"
             )
         raise DomainNoticeError(
-            "🔒 <b>DiskWala ফাইলটি শুধুমাত্র DiskWala অ্যাপে (x-dw-sig) লক করা!</b>\n\n"
+            "🔒 <b>এই DiskWala ফাইলটি শুধু DiskWala অ্যাপে (PairIP <code>x-dw-sig</code>) লক করা!</b>\n\n"
             f"{meta_block}\n\n"
-            "⚠️ আপনার DiskWala কুকিজ দিয়েও সার্ভার এই ফাইলটির ওয়েব ডাউনলোড URL দেয়নি (থার্ড-পার্টি আপলোডারের ফাইলের S3 key ও CDN স্ট্রিম শুধু অফিসিয়াল Android/iOS অ্যাপে আনলক হয়)।"
+            "⚠️ আপনার DiskWala সেশন সক্রিয় থাকলেও অন্য আপলোডারের ফাইলের S3 key ও CDN স্ট্রিম ওয়েব API দেয় না — এটি শুধু অফিসিয়াল DiskWala Android/iOS অ্যাপেই চলে।"
         )
     finally:
         with contextlib.suppress(Exception):
