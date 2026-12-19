@@ -48,6 +48,7 @@ import html
 import base64
 import struct
 import hashlib
+import hmac
 import socket
 import signal
 import copy
@@ -64,7 +65,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, urljoin
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, urljoin, quote_plus, unquote
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -220,6 +221,8 @@ if LOCAL_API_ENABLED or MTPROTO_UPLOAD_ENABLED:
 else:
     MAX_TELEGRAM_FILE_SIZE = 49 * 1024 * 1024  # ক্লাউড টেলিগ্রাম বট API এর ৫০MB সীমার একটু নিচে
 
+# অটো কোয়ালিটি ("best") সবসময় এই সীমার নিচে সর্বোচ্চ রেজুলেশন বেছে নেবে যাতে ২GB-এর মধ্যে ১টি সিঙ্গেল ফাইল হিসেবেই আপলোড হয় (কোনো পার্ট না ভেঙে)
+SAFE_SINGLE_VIDEO_BYTES = int(MAX_TELEGRAM_FILE_SIZE * 0.974)
 SPLIT_TARGET_SIZE = int(MAX_TELEGRAM_FILE_SIZE * 0.92)  # প্রতিটা পার্টের টার্গেট সাইজ (মার্জিনসহ)
 COMPRESS_TARGET_SIZE = int(MAX_TELEGRAM_FILE_SIZE * 0.93)  # split ব্যর্থ হলে fallback কমপ্রেশনের টার্গেট
 COMPRESS_MAX_ATTEMPTS = 3  # প্রথম চেষ্টায় সাইজ না মিললে আরও ছোট bitrate এ পুনরায় চেষ্টা
@@ -475,6 +478,19 @@ def _canonical_history_key(stored_url: str) -> str:
             m_tt = re.search(r"/video/(\d+)", path)
             if m_tt:
                 return f"tt:{m_tt.group(1)}"
+
+        # ৩.৫. 1024TeraBox ও সব TeraBox মিরর ডোমেইন (surl ভিত্তিক)
+        if _is_terabox_url(u):
+            tb_surl = _extract_terabox_surl(u)
+            if tb_surl:
+                tb_core = tb_surl[1:] if (tb_surl.startswith("1") and len(tb_surl) > 12) else tb_surl
+                return f"tb:{tb_core}"
+
+        # ৩.৬. DiskWala (ফাইল/অ্যাপ আইডি ভিত্তিক)
+        if _is_diskwala_url(u):
+            dw_id, _ = _extract_diskwala_id(u)
+            if dw_id:
+                return f"dw:{dw_id.lower()}"
 
         # ৪. সাধারণ / CDN / .m3u8 লিংক — ক্ষণস্থায়ী সিগনেচার ও ট্র্যাকিং প্যারামিটার বাদ দিয়ে পাথ নরমালাইজ
         qs_raw = parse_qs(parsed.query, keep_blank_values=False)
@@ -1148,6 +1164,12 @@ def _cookies_usable_for_url(url: str) -> bool:
             return False
         return "youtube.com" in content or "google.com" in content
 
+    if _is_terabox_url(url):
+        return any(k in content for k in ("terabox", "1024tera", "freeterabox", "nephobox", "4funbox", "mirrobox", "momerybox", "teraboxlink", "teraboxshare"))
+
+    if _is_diskwala_url(url):
+        return "diskwala" in content
+
     try:
         host = (urlparse(url).hostname or "").lower()
     except Exception:
@@ -1601,6 +1623,10 @@ def _fallback_webpage_media_extract(url: str) -> Optional[dict]:
 
 class AyloAuthError(RuntimeError):
     """Aylo / Project1Service মেম্বার এরিয়ার লগইন বা মেয়াদোত্তীর্ণ টোকেন সংক্রান্ত স্পষ্ট বার্তা।"""
+
+
+class DomainNoticeError(AyloAuthError):
+    """নির্দিষ্ট ডোমেইন (যেমন DiskWala বা TeraBox) সংক্রান্ত স্পষ্ট HTML নির্দেশনা ও মেটাডেটা বার্তা।"""
 
 
 AYLO_BASE_DOMAINS = {
@@ -2104,6 +2130,16 @@ KNOWN_AUTH_COOKIES: dict[str, set[str]] = {
     "tiktok.com": {"sessionid", "sid_tt", "sessionid_ss"},
     "x.com": {"auth_token"},
     "twitter.com": {"auth_token"},
+    "terabox.com": {"ndus", "BDUSS"},
+    "1024terabox.com": {"ndus", "BDUSS"},
+    "1024tera.com": {"ndus", "BDUSS"},
+    "terabox.app": {"ndus", "BDUSS"},
+    "teraboxapp.com": {"ndus", "BDUSS"},
+    "freeterabox.com": {"ndus", "BDUSS"},
+    "nephobox.com": {"ndus", "BDUSS"},
+    "teraboxlink.com": {"ndus", "BDUSS"},
+    "diskwala.com": {"token", "jwt", "__Secure-token", "access_token", "session"},
+    "diskwala.net": {"token", "jwt", "__Secure-token", "access_token", "session"},
 }
 
 NON_AUTH_COOKIE_PREFIXES = ("_ga", "_gid", "_gat", "cookieconsent", "__cf_bm", "vjs-analytics", "atstrack", "notification_")
@@ -2523,18 +2559,14 @@ def _fallback_aylo_member_extract(url: str) -> Optional[dict]:
 
     if by_height:
         formats = [by_height[h] for h in sorted(by_height)]
-        best_fmt = formats[-1]
-        # Quick Download ("best") এ ফাইল সাইজ ~১.৫GB এর নিচে রেখে সর্বোচ্চ HD রেজুলেশন বেছে নেওয়া (যেমন 720p/1080p),
-        # যাতে ২GB সিঙ্গেল-ফাইল টেলিগ্রাম লিমিটে পার্ট না ভেঙে একটি পূর্ণ ভিডিও হিসেবেই দ্রুত যায়!
-        if (best_fmt.get("filesize") or 0) > 1_500_000_000 or best_fmt["height"] > 1080:
-            under_limit = [f for f in formats if (f.get("filesize") or 0) <= 1_500_000_000 and f["height"] <= 1080]
-            if under_limit:
-                best_fmt = under_limit[-1]
-            else:
-                le_1080 = [f for f in formats if f["height"] <= 1080]
-                if le_1080:
-                    best_fmt = le_1080[-1]
-        logger.info("✅ Aylo এক্সট্র্যাকশন সফল: scene=%s qualities=%s default=%dp", scene_id, [f["height"] for f in formats], best_fmt["height"])
+        best_fmt = _pick_best_under_2gb_format(formats, SAFE_SINGLE_VIDEO_BYTES, float(duration or 0)) or formats[-1]
+        logger.info(
+            "✅ Aylo এক্সট্র্যাকশন সফল: scene=%s qualities=%s auto_<2GB=%dp (~%s)",
+            scene_id,
+            [f["height"] for f in formats],
+            best_fmt["height"],
+            _format_size(best_fmt.get("filesize") or 0) if best_fmt.get("filesize") else "?",
+        )
         return {
             "title": title,
             "duration": duration,
@@ -2570,11 +2602,1032 @@ def _fallback_aylo_member_extract(url: str) -> Optional[dict]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# স্মার্ট অটো <2GB সর্বোচ্চ রেজুলেশন সিলেক্টর (সব প্ল্যাটফর্মের জন্য)
+# ---------------------------------------------------------------------------
+def _estimate_format_bytes(fmt: Optional[dict], fallback_duration: float = 0.0) -> int:
+    """যেকোনো ভিডিও/অডিও ফরম্যাটের সম্ভাব্য ফাইল সাইজ (বাইট) নিখুঁতভাবে হিসাব করে।"""
+    if not isinstance(fmt, dict):
+        return 0
+    for k in ("filesize", "filesize_approx"):
+        v = fmt.get(k)
+        if v:
+            try:
+                iv = int(v)
+                if iv > 0:
+                    return iv
+            except (TypeError, ValueError):
+                pass
+    dur = float(fmt.get("duration") or fallback_duration or 0.0)
+    if dur <= 0:
+        return 0
+    tbr = fmt.get("tbr")
+    if not tbr:
+        vbr = float(fmt.get("vbr") or 0.0)
+        abr = float(fmt.get("abr") or 0.0)
+        tbr = vbr + abr
+    try:
+        kbps = float(tbr or 0.0)
+    except (TypeError, ValueError):
+        kbps = 0.0
+    if kbps > 0:
+        # kbps -> bytes/sec + ৩% কন্টেইনার/মাক্সিং মার্জিন
+        return int((kbps * 1000.0 / 8.0) * dur * 1.03)
+    return 0
+
+
+def _pick_best_under_2gb_format(
+    formats: list[dict],
+    max_bytes: Optional[int] = None,
+    fallback_duration: float = 0.0,
+) -> Optional[dict]:
+    """
+    সব ফরম্যাটের মধ্য থেকে max_bytes (~১.৯ GB) সীমার নিচে থাকা সর্বোচ্চ রেজুলেশনের ফরম্যাট বেছে নেয়,
+    যাতে টেলিগ্রামে পার্ট না ভেঙে ১টি সিঙ্গেল ভিডিও হিসেবেই সর্বোচ্চ HD কোয়ালিটিতে আপলোড হয়।
+    """
+    valid = [f for f in (formats or []) if isinstance(f, dict) and f.get("url")]
+    if not valid:
+        return None
+    limit = int(max_bytes or SAFE_SINGLE_VIDEO_BYTES)
+
+    scored: list[tuple[dict, int, int, int]] = []
+    for f in valid:
+        h = int(f.get("height") or 0)
+        sz = _estimate_format_bytes(f, fallback_duration)
+        pref_http = 1 if f.get("_is_http") else 0
+        scored.append((f, h, sz, pref_http))
+
+    # ১. যেগুলোর ফাইল সাইজ জানা আছে এবং SAFE_SINGLE_VIDEO_BYTES এর নিচে — সেগুলোর মধ্যে সর্বোচ্চ রেজুলেশন!
+    under_known = [x for x in scored if 0 < x[2] <= limit]
+    if under_known:
+        under_known.sort(key=lambda x: (x[1], x[2], x[3]))
+        return under_known[-1][0]
+
+    # ২. সব ফরম্যাটের সাইজই যদি সীমার বেশি হয় -> সবচেয়ে ছোট সাইজের ফরম্যাট বেছে নেওয়া (যাতে পার্ট ন্যূনতম হয়)
+    over_known = [x for x in scored if x[2] > limit]
+    if over_known and len(over_known) == len(scored):
+        over_known.sort(key=lambda x: (x[2], -x[1]))
+        return over_known[0][0]
+
+    # ৩. সাইজ অজানা থাকলে (0) নিরাপদ <=1080p সর্বোচ্চ রেজুলেশন, না থাকলে সর্বোচ্চটি
+    unknown = [x for x in scored if x[2] == 0]
+    if unknown:
+        le_1080 = [x for x in unknown if x[1] <= 1080]
+        pool = le_1080 or unknown
+        pool.sort(key=lambda x: (x[1], x[3]))
+        return pool[-1][0]
+
+    scored.sort(key=lambda x: (x[1], x[3]))
+    return scored[-1][0]
+
+
+def _make_ytdlp_smart_2gb_selector(mode: str, max_bytes: Optional[int] = None) -> Callable[[dict], object]:
+    """
+    yt-dlp-এর নেটিভ কল্যাবল ফরম্যাট সিলেক্টর — YouTube/FB/Insta/যেকোনো সাইটে অটো কোয়ালিটির সময়
+    স্বয়ংক্রিয়ভাবে ২GB-এর নিচে থাকা সর্বোচ্চ রেজুলেশন (4K/1080p/720p/480p...) সিলেক্ট করে।
+    """
+    def _selector(ctx: dict):
+        limit = int(max_bytes or SAFE_SINGLE_VIDEO_BYTES)
+        formats = [f for f in (ctx.get("formats") or []) if isinstance(f, dict) and f.get("url")]
+        if not formats:
+            return
+        info_dict = ctx.get("info_dict") or {}
+        duration = float(info_dict.get("duration") or 0.0)
+
+        muxed: list[dict] = []
+        v_only: list[dict] = []
+        a_only: list[dict] = []
+        for f in formats:
+            vc = f.get("vcodec")
+            ac = f.get("acodec")
+            has_v = vc not in (None, "none")
+            has_a = ac not in (None, "none")
+            # স্টোরিবোর্ড/ইমেজ ফরম্যাট বাদ দেওয়া
+            if (f.get("ext") or "").lower() in ("mhtml", "jpg", "jpeg", "png", "webp"):
+                continue
+            if has_v and has_a:
+                muxed.append(f)
+            elif has_v:
+                v_only.append(f)
+            elif has_a:
+                a_only.append(f)
+
+        # সেরা কম্প্যাটিবল অডিও ট্র্যাক বাছাই (MP4/AAC অগ্রাধিকার)
+        best_audio: Optional[dict] = None
+        if a_only:
+            def _audio_rank(a: dict) -> tuple[int, float, int]:
+                ext = (a.get("ext") or "").lower()
+                acodec = (a.get("acodec") or "").lower()
+                mp4_ok = 1 if (ext in ("m4a", "mp4") or "mp4a" in acodec or "aac" in acodec) else 0
+                abr = float(a.get("abr") or a.get("tbr") or 0.0)
+                sz = _estimate_format_bytes(a, duration)
+                return (mp4_ok, abr, sz)
+
+            best_audio = max(a_only, key=_audio_rank)
+        audio_sz = _estimate_format_bytes(best_audio, duration) if best_audio else 0
+        if best_audio and audio_sz <= 0 and duration > 0:
+            audio_sz = int((128_000 / 8.0) * duration)
+
+        # সব সম্ভাব্য (video+audio বা muxed) ক্যান্ডিডেট তালিকা তৈরি
+        # tuple: (height, mp4_pref, fps, tbr, est_total_bytes, payload_dict)
+        candidates: list[tuple[int, int, float, float, int, dict]] = []
+
+        for v in v_only:
+            h = int(v.get("height") or 0)
+            fps = float(v.get("fps") or 0.0)
+            tbr = float(v.get("tbr") or v.get("vbr") or 0.0)
+            ext = (v.get("ext") or "").lower()
+            vcodec = (v.get("vcodec") or "").lower()
+            mp4_ok = 1 if (ext == "mp4" or "avc" in vcodec or "h264" in vcodec) else 0
+            v_sz = _estimate_format_bytes(v, duration)
+            if mode == "novoice" or best_audio is None:
+                est_tot = v_sz
+                candidates.append((h, mp4_ok, fps, tbr, est_tot, v))
+            else:
+                est_tot = (v_sz + audio_sz) if v_sz > 0 else 0
+                merged_payload = {
+                    "format_id": f"{v.get('format_id')}+{best_audio.get('format_id')}",
+                    "ext": "mp4",
+                    "requested_formats": [v, best_audio],
+                    "protocol": f"{v.get('protocol') or 'https'}+{best_audio.get('protocol') or 'https'}",
+                }
+                candidates.append((h, mp4_ok, fps, tbr, est_tot, merged_payload))
+
+        for m in muxed:
+            h = int(m.get("height") or 0)
+            fps = float(m.get("fps") or 0.0)
+            tbr = float(m.get("tbr") or 0.0)
+            ext = (m.get("ext") or "").lower()
+            mp4_ok = 1 if ext == "mp4" else 0
+            m_sz = _estimate_format_bytes(m, duration)
+            candidates.append((h, mp4_ok, fps, tbr, m_sz, m))
+
+        if not candidates:
+            yield formats[-1]
+            return
+
+        # ১. জানা সাইজগুলোর মধ্যে <= limit সর্বোচ্চ রেজুলেশন!
+        under_known = [c for c in candidates if 0 < c[4] <= limit]
+        if under_known:
+            chosen = max(under_known, key=lambda c: (c[0], c[1], c[2], c[3]))
+            logger.info(
+                "🎯 স্মার্ট <2GB অটো সিলেক্টর: %dp (~%.1f MB, limit=%d MB)",
+                chosen[0], chosen[4] / (1024 * 1024), limit // (1024 * 1024),
+            )
+            yield chosen[5]
+            return
+
+        # ২. সব জানা সাইজই যদি limit এর উপরে হয় এবং কোনো অজানা সাইজ না থাকে -> সবচেয়ে ছোট সাইজ (পার্ট কমাতে)
+        over_known = [c for c in candidates if c[4] > limit]
+        unknown = [c for c in candidates if c[4] == 0]
+        if over_known and not unknown:
+            chosen = min(over_known, key=lambda c: (c[4], -c[0]))
+            logger.info(
+                "🎯 স্মার্ট <2GB সিলেক্টর (সব ফরম্যাট >%dMB — সবচেয়ে ছোট %dp ~%.1f MB বাছাই):",
+                limit // (1024 * 1024), chosen[0], chosen[4] / (1024 * 1024),
+            )
+            yield chosen[5]
+            return
+
+        # ৩. সাইজ অজানা থাকলে (যেমন কিছু HLS/স্ট্রিমিং সাইট) নিরাপদ <=1080p সর্বোচ্চ রেজুলেশন বাছাই
+        pool = [c for c in (unknown or candidates) if c[0] <= 1080] or (unknown or candidates)
+        chosen = max(pool, key=lambda c: (c[0], c[1], c[2], c[3]))
+        logger.info("🎯 স্মার্ট অটো সিলেক্টর (সাইজ অজানা): %dp বাছাই হয়েছে", chosen[0])
+        yield chosen[5]
+
+    return _selector
+
+
+def _ydl_clean_opts(opts: dict) -> dict:
+    """yt-dlp-এ পাঠানোর আগে আমাদের অভ্যন্তরীণ '_' প্রিফিক্স কীগুলো বাদ দেয়।"""
+    return {k: v for k, v in opts.items() if not str(k).startswith("_")}
+
+
+# ---------------------------------------------------------------------------
+# 1024TeraBox (ও সব TeraBox মিরর ডোমেইন) ফুল এক্সট্র্যাক্টর
+# ---------------------------------------------------------------------------
+TERABOX_DOMAINS = {
+    "1024terabox.com", "1024tera.com", "1024terabox.app", "1024tera.co",
+    "terabox.com", "terabox.app", "teraboxapp.com", "terabox.net", "terabox.jp",
+    "terabox.fun", "terabox.space", "terabox.club", "terabox.link", "terabox.xyz",
+    "terabox.me", "terabox.site", "terabox.online", "terabox.download",
+    "teraboxdownload.com", "teraboxdownloads.com", "teraboxpro.com",
+    "teraboxshare.com", "teraboxurl.com", "teraboxlink.com", "terasharelink.com",
+    "terasharefile.com", "terafileshare.com", "freeterabox.com", "nephobox.com",
+    "4funbox.com", "4funbox.co", "mirrobox.com", "momerybox.com", "tibibox.com",
+    "gibibox.com", "goaibox.com", "dumbox.com",
+}
+TERABOX_PAGE_HOSTS = (
+    "https://www.terabox.com",
+    "https://www.terabox.app",
+    "https://www.1024tera.com",
+    "https://www.1024terabox.com",
+)
+TERABOX_SIGN_KEY = b"iuuPc64E4Fhn0rTXEzrnbLph0o5qyEEa"
+TERABOX_APP_ID = "250528"
+TERABOX_VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".flv", ".3gp", ".mpg", ".mpeg")
+
+
+def _is_terabox_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host.startswith("www."):
+        host = host[4:]
+    if host in TERABOX_DOMAINS:
+        return True
+    bdom = _host_base_domain(host)
+    if bdom in TERABOX_DOMAINS:
+        return True
+    return bool(re.search(r"(?:^|[.-])(?:1024tera|terabox|nephobox|4funbox|mirrobox|momerybox|freeterabox)(?:[.-]|$)", host))
+
+
+def _extract_terabox_surl(url: str) -> Optional[str]:
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return None
+    qs = parse_qs(parsed.query)
+    for k in ("surl", "shorturl", "shortUrl", "short_url"):
+        vals = qs.get(k)
+        if vals and vals[0].strip():
+            return vals[0].strip()
+    m = re.search(r"/(?:s|share|sharing|link|file)/([A-Za-z0-9_-]{6,})", parsed.path or "", re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _load_terabox_cookies() -> dict[str, str]:
+    """ACTIVE_COOKIES_FILE বা TERABOX_COOKIE / TERABOX_NDUS এনভায়রনমেন্ট থেকে TeraBox কুকি লোড করে।"""
+    out: dict[str, str] = {}
+    env_ndus = (os.environ.get("TERABOX_NDUS") or "").strip()
+    if env_ndus:
+        out["ndus"] = env_ndus
+    env_ck = (os.environ.get("TERABOX_COOKIE") or "").strip()
+    if env_ck:
+        for part in env_ck.replace("Cookie:", "").replace("cookie:", "").split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() and v.strip():
+                    out[k.strip()] = v.strip()
+    if ACTIVE_COOKIES_FILE and os.path.exists(ACTIVE_COOKIES_FILE):
+        with contextlib.suppress(Exception):
+            raw = Path(ACTIVE_COOKIES_FILE).read_text(encoding="utf-8", errors="ignore")
+            for c in _parse_netscape_cookies(raw):
+                dom = (c.get("domain") or "").lower()
+                if any(k in dom for k in ("terabox", "1024tera", "freeterabox", "nephobox", "4funbox", "mirrobox", "momerybox", "teraboxlink", "teraboxshare")):
+                    if c.get("name") and c.get("value"):
+                        out[c["name"]] = c["value"]
+    return out
+
+
+def _parse_terabox_initial_state(html_text: str) -> Optional[dict]:
+    m = re.search(r"window\.__INITIAL_STATE__\s*=\s*", html_text)
+    if not m:
+        return None
+    start = html_text.find("{", m.end())
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for idx in range(start, len(html_text)):
+        ch = html_text[idx]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    st = json.loads(html_text[start : idx + 1])
+                    sinfo = ((st.get("pinia") or {}).get("share") or {}).get("shareInfo")
+                    if isinstance(sinfo, dict):
+                        return sinfo
+                except Exception:
+                    return None
+                break
+    return None
+
+
+def _guess_height_from_filename(name: str, default_h: int = 720) -> int:
+    low = (name or "").lower()
+    for h_val, pats in (
+        (2160, ("2160p", "4k", "uhd")),
+        (1440, ("1440p", "2k")),
+        (1080, ("1080p", "fhd", "1920x1080")),
+        (720, ("720p", "1280x720")),
+        (480, ("480p", "854x480")),
+        (360, ("360p",)),
+    ):
+        if any(p in low for p in pats):
+            return h_val
+    return default_h
+
+
+def _fallback_terabox_extract(url: str) -> Optional[dict]:
+    """
+    1024terabox.com সহ সব TeraBox মিরর লিংক থেকে ভিডিও মেটাডেটা ও সরাসরি MP4/HLS স্ট্রিম বের করে।
+    কুকি ছাড়াও কাজ করে (ফ্রি স্ট্রিমিং + full-ts রিরাইট), এবং `ndus` কুকি থাকলে ফুল HD/1080p ও অরিজিনাল dlink আনলক হয়।
+    """
+    raw_token = _extract_terabox_surl(url)
+    if not raw_token:
+        raise DomainNoticeError(
+            "❌ <b>সঠিক TeraBox শেয়ার লিংক পাওয়া যায়নি!</b>\n\n"
+            "💡 অনুগ্রহ করে সম্পূর্ণ শেয়ার লিংক পাঠান, যেমন: <code>https://1024terabox.com/s/1...</code>"
+        )
+    qs_in = parse_qs(urlparse(url).query)
+    pwd = (qs_in.get("pwd") or [""])[0].strip()
+
+    surl_cands = [raw_token[1:], raw_token] if (raw_token.startswith("1") and len(raw_token) > 12) else [raw_token]
+    tb_cookies = _load_terabox_cookies()
+    has_auth_cookie = bool(tb_cookies.get("ndus") or tb_cookies.get("BDUSS"))
+    proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": ua, "Accept-Language": "en-US,en;q=0.9"})
+    if proxies:
+        sess.proxies.update(proxies)
+    for ck_k, ck_v in tb_cookies.items():
+        sess.cookies.set(ck_k, ck_v)
+
+    share_info: Optional[dict] = None
+    js_token: str = ""
+    win_origin: str = TERABOX_PAGE_HOSTS[0]
+    win_referer: str = f"{TERABOX_PAGE_HOSTS[0]}/sharing/link?surl={surl_cands[0]}"
+    win_surl: str = surl_cands[0]
+    missing_share = False
+
+    try:
+        for cand in surl_cands:
+            for host in TERABOX_PAGE_HOSTS:
+                page_u = f"{host}/sharing/link?surl={cand}"
+                try:
+                    r = sess.get(page_u, timeout=14, allow_redirects=True)
+                except Exception as e:
+                    logger.debug("TeraBox page fetch warning (%s): %s", host, e)
+                    continue
+                if r.status_code != 200 or not r.text:
+                    continue
+                html_t = r.text
+                if tb_cookies.get("ndus"):
+                    sess.cookies.set("ndus", tb_cookies["ndus"])
+                sinfo = _parse_terabox_initial_state(html_t)
+                if not sinfo:
+                    continue
+                err_no = int(sinfo.get("errno") or 0)
+                has_share = bool(sinfo.get("shareid")) and (int(sinfo.get("filesTotal") or 0) >= 1 or bool(sinfo.get("fileInfo")))
+                if err_no == 0 and has_share:
+                    share_info = sinfo
+                    win_surl = str(sinfo.get("surl") or cand)
+                    win_referer = r.url or page_u
+                    try:
+                        p_win = urlparse(win_referer)
+                        if p_win.scheme and p_win.netloc:
+                            win_origin = f"{p_win.scheme}://{p_win.netloc}"
+                        else:
+                            win_origin = host
+                    except Exception:
+                        win_origin = host
+                    m_jst = re.search(r"fn%28%22([0-9A-Fa-f]{40,})%22%29", html_t) or re.search(r'fn\("([0-9A-Fa-f]{40,})"\)', html_t)
+                    if m_jst:
+                        js_token = m_jst.group(1)
+                    break
+                if err_no in (460030, 105, 140, 112, 116):
+                    missing_share = True
+            if share_info:
+                break
+
+        if not share_info:
+            if missing_share:
+                raise DomainNoticeError(
+                    "❌ <b>TeraBox লিংকটি পাওয়া যায়নি বা মেয়াদ শেষ হয়ে গেছে!</b>\n\n"
+                    "🔗 আপলোডার ফাইলটি ডিলিট করে দিয়েছেন অথবা শেয়ার লিংকটির মেয়াদ শেষ।"
+                )
+            raise DomainNoticeError(
+                "⚠️ <b>TeraBox সার্ভার এই মুহূর্তে পেজ লোড করতে দেয়নি!</b>\n\n"
+                "💡 কিছুক্ষণ পর আবার চেষ্টা করুন, অথবা Cookie-Editor থেকে <code>1024terabox.com</code> কুকিজ (<code>ndus</code>) পেস্ট করে পাঠান।"
+            )
+
+        # পাসওয়ার্ড থাকলে ভেরিফাই করা
+        if pwd:
+            with contextlib.suppress(Exception):
+                sess.post(
+                    f"{win_origin}/share/verify",
+                    params={"app_id": TERABOX_APP_ID, "web": "1", "channel": "dubox", "clienttype": "0", "surl": win_surl},
+                    data={"pwd": pwd},
+                    headers={"Referer": win_referer, "X-Requested-With": "XMLHttpRequest"},
+                    timeout=10,
+                )
+
+        uk = str(share_info.get("uk") or "")
+        shareid = str(share_info.get("shareid") or "")
+        file_entry: Optional[dict] = None
+        finfo_ssr = share_info.get("fileInfo") if isinstance(share_info.get("fileInfo"), dict) else None
+        if finfo_ssr and str(finfo_ssr.get("isdir") or "0") != "1" and finfo_ssr.get("fs_id"):
+            file_entry = finfo_ssr
+        else:
+            # ফোল্ডার বা মাল্টি-ফাইল শেয়ার হলে /share/list থেকে সবচেয়ে বড় ভিডিও ফাইলটি খুঁজে বের করা
+            def _list_tb_dir(dir_path: str = "/", depth: int = 0) -> list[dict]:
+                nonlocal uk, shareid
+                if depth > 2:
+                    return []
+                found_files: list[dict] = []
+                for short_form in (win_surl, f"1{win_surl}"):
+                    params = {
+                        "app_id": TERABOX_APP_ID, "web": "1", "channel": "dubox", "clienttype": "0",
+                        "shorturl": short_form, "dir": dir_path, "page": "1", "num": "100",
+                        "order": "time", "desc": "1", "scene": "",
+                    }
+                    if js_token:
+                        params["jsToken"] = js_token
+                    if dir_path == "/":
+                        params["root"] = "1"
+                    try:
+                        rl = sess.get(
+                            f"{win_origin}/share/list",
+                            params=params,
+                            headers={"Referer": win_referer, "X-Requested-With": "XMLHttpRequest"},
+                            timeout=12,
+                        )
+                        lj = rl.json()
+                    except Exception:
+                        continue
+                    if int(lj.get("errno") or 0) == 0 and isinstance(lj.get("list"), list):
+                        if not uk and lj.get("uk"):
+                            uk = str(lj["uk"])
+                        if not shareid and (lj.get("share_id") or lj.get("shareid")):
+                            shareid = str(lj.get("share_id") or lj.get("shareid"))
+                        for it in lj["list"]:
+                            if str(it.get("isdir") or "0") == "1" and it.get("path"):
+                                found_files.extend(_list_tb_dir(str(it["path"]), depth + 1))
+                            elif it.get("fs_id"):
+                                found_files.append(it)
+                        break
+                return found_files
+
+            all_files = _list_tb_dir("/")
+            if all_files:
+                vid_files = [
+                    x for x in all_files
+                    if str(x.get("category") or "") == "1"
+                    or str(x.get("server_filename") or "").lower().endswith(TERABOX_VIDEO_EXTS)
+                ]
+                pool_f = vid_files or all_files
+                file_entry = max(pool_f, key=lambda x: int(x.get("size") or 0))
+
+        if not file_entry:
+            raise DomainNoticeError(
+                "❌ <b>এই TeraBox লিংকে ডাউনলোডযোগ্য কোনো ভিডিও ফাইল পাওয়া যায়নি!</b>\n"
+                "💡 ফোল্ডারটি খালি হতে পারে অথবা প্রাইভেট/পাসওয়ার্ড-প্রটেক্টেড।"
+            )
+
+        fs_id = str(file_entry.get("fs_id") or "")
+        title_raw = str(file_entry.get("server_filename") or file_entry.get("filename") or f"TeraBox_{win_surl}").strip()
+        title = re.sub(r"\.(?:mp4|mkv|webm|mov|avi|m4v|ts)$", "", title_raw, flags=re.IGNORECASE).strip() or title_raw
+        orig_size = int(file_entry.get("size") or 0)
+        duration = float(file_entry.get("duration") or 0)
+        src_w = int(file_entry.get("width") or 0)
+        src_h = int(file_entry.get("height") or 0)
+        thumbs = file_entry.get("thumbs") if isinstance(file_entry.get("thumbs"), dict) else {}
+        thumb = thumbs.get("url3") or thumbs.get("url2") or thumbs.get("url1") or thumbs.get("icon")
+
+        # duration বা resolution না থাকলে /share/mediameta থেকে সংগ্রহ করা
+        if (duration <= 0 or src_h <= 0) and uk and shareid and fs_id:
+            with contextlib.suppress(Exception):
+                mm_r = sess.get(
+                    f"{win_origin}/share/mediameta",
+                    params={
+                        "app_id": TERABOX_APP_ID, "web": "1", "channel": "dubox", "clienttype": "0",
+                        "psign": "0", "clientfrom": "h5", "uk": uk, "shareid": shareid, "fid": fs_id,
+                        "timestamp": str(int(time.time())), "jsToken": js_token,
+                    },
+                    headers={"Referer": win_referer},
+                    timeout=8,
+                )
+                mm_j = mm_r.json()
+                if int(mm_j.get("errno") or 0) == 0:
+                    mm_info = mm_j.get("info") if isinstance(mm_j.get("info"), dict) else mm_j
+                    duration = float(mm_info.get("duration") or duration or 0)
+                    src_w = int(mm_info.get("width") or src_w or 0)
+                    src_h = int(mm_info.get("height") or src_h or 0)
+
+        if src_h <= 0:
+            src_h = _guess_height_from_filename(title_raw, default_h=720)
+
+        formats: list[dict] = []
+
+        # ১. অরিজিনাল ডাইরেক্ট ডাউনলোড লিংক (dlink) — সরাসরি থাকলে অথবা ndus কুকিজ দিয়ে /share/download বা /api/filemetas থেকে
+        dlink = str(file_entry.get("dlink") or "").strip()
+        if not dlink and has_auth_cookie and uk and shareid and fs_id:
+            s_sign = str(share_info.get("sign") or "")
+            s_ts = str(share_info.get("timestamp") or "")
+            if s_sign and s_ts:
+                with contextlib.suppress(Exception):
+                    r_dl = sess.post(
+                        f"{win_origin}/share/download",
+                        params={
+                            "app_id": TERABOX_APP_ID, "web": "1", "channel": "dubox", "clienttype": "0",
+                            "jsToken": js_token, "sign": s_sign, "timestamp": s_ts,
+                        },
+                        data={
+                            "shareid": shareid, "uk": uk, "product": "share",
+                            "fid_list": f"[{fs_id}]", "primaryid": shareid, "type": "nolimit",
+                        },
+                        headers={"Referer": win_referer, "X-Requested-With": "XMLHttpRequest"},
+                        timeout=10,
+                    )
+                    dl_j = r_dl.json()
+                    if int(dl_j.get("errno") or 0) == 0 and dl_j.get("dlink"):
+                        dlink = str(dl_j["dlink"]).strip()
+            if not dlink:
+                with contextlib.suppress(Exception):
+                    r_fm = sess.get(
+                        f"{win_origin}/api/filemetas",
+                        params={
+                            "app_id": TERABOX_APP_ID, "web": "1", "channel": "dubox", "clienttype": "0",
+                            "jsToken": js_token, "target": json.dumps([fs_id]), "dlink": "1",
+                            "shorturl": win_surl, "root": "1", "scene": "",
+                        },
+                        headers={"Referer": win_referer},
+                        timeout=10,
+                    )
+                    fm_j = r_fm.json()
+                    info_arr = fm_j.get("info") if isinstance(fm_j.get("info"), list) else []
+                    if info_arr and isinstance(info_arr[0], dict) and info_arr[0].get("dlink"):
+                        dlink = str(info_arr[0]["dlink"]).strip()
+
+        if dlink and dlink.startswith("http"):
+            formats.append(
+                {
+                    "format_id": f"tb-orig-{src_h}p",
+                    "url": dlink,
+                    "ext": "mp4",
+                    "height": src_h,
+                    "filesize": orig_size or None,
+                    "vcodec": "h264",
+                    "acodec": "aac",
+                    "_is_http": True,
+                }
+            )
+
+        # ২. /share/streaming থেকে সব সক্রিয় HLS কোয়ালিটি (1080p, 720p, 480p, 360p) প্যারালাল প্রোব করা!
+        browserid = sess.cookies.get("browserid") or ""
+        ts_now = int(time.time())
+        sign_hmac = hmac.new(TERABOX_SIGN_KEY, f"0dubox{browserid}{ts_now}".encode("utf-8"), hashlib.sha1).hexdigest()
+        ck_snapshot = sess.cookies.get_dict()
+
+        def _probe_tb_stream(h_num: int, stypes: tuple[str, ...]) -> Optional[dict]:
+            for stype in stypes:
+                params = {
+                    "uk": uk, "shareid": shareid, "type": stype, "fid": fs_id,
+                    "sign": sign_hmac, "timestamp": str(ts_now), "jsToken": js_token,
+                    "esl": "1", "isplayer": "1", "ehps": "1",
+                    "clienttype": "0", "app_id": TERABOX_APP_ID, "web": "1", "channel": "dubox",
+                }
+                s_u = f"{win_origin}/share/streaming?{urlencode(params)}"
+                try:
+                    rs = requests.get(
+                        s_u,
+                        headers={"User-Agent": ua, "Referer": win_referer, "Accept": "*/*"},
+                        cookies=ck_snapshot,
+                        proxies=proxies,
+                        timeout=10,
+                    )
+                except Exception:
+                    continue
+                txt = rs.text or ""
+                if not txt.startswith("#EXTM3U"):
+                    continue
+                segs = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith("http")]
+                if not segs:
+                    continue
+                m3u_dur = sum(float(x) for x in re.findall(r"#EXTINF:([\d.]+)", txt))
+                qs0 = parse_qs(urlparse(segs[0]).query)
+                ts_sz = int((qs0.get("ts_size") or ["0"])[0]) if (qs0.get("ts_size") or ["0"])[0].isdigit() else 0
+
+                # গেস্ট সেশনে প্লেলিস্টে মাত্র ৩ সেগমেন্ট (৩০ সেকেন্ড) থাকলে ts_size রিরাইট করে পূর্ণ ট্রান্সকোডেড .ts স্ট্রিম যাচাই
+                if len(segs) <= 6 and ts_sz > 2_000_000 and (duration <= 0 or m3u_dur < max(60.0, duration * 0.5)):
+                    rew_u = re.sub(r"([?&])range=[^&]+", rf"\1range=0-{ts_sz - 1}", segs[0])
+                    rew_u = re.sub(r"([?&])len=[^&]+", rf"\1len={ts_sz}", rew_u)
+                    try:
+                        rp = requests.get(
+                            rew_u,
+                            headers={"User-Agent": ua, "Range": "bytes=0-1023"},
+                            proxies=proxies,
+                            timeout=8,
+                            stream=True,
+                        )
+                        first_b = next(rp.iter_content(chunk_size=64), b"")
+                        rp.close()
+                        if rp.status_code in (200, 206) and first_b[:1] == b"\x47":
+                            return {
+                                "format_id": f"tb-ts-{h_num}p",
+                                "url": rew_u,
+                                "ext": "mp4",
+                                "height": h_num,
+                                "filesize": ts_sz,
+                                "vcodec": "h264",
+                                "acodec": "aac",
+                                "_is_http": True,
+                                "_remux_ts_to_mp4": True,
+                            }
+                    except Exception:
+                        pass
+
+                est_sz = ts_sz or None
+                if not est_sz and duration > 0:
+                    kbps_map = {1080: 2800, 720: 1500, 480: 850, 360: 500}
+                    est_sz = int((kbps_map.get(h_num, 900) * 1000 / 8) * duration)
+                return {
+                    "format_id": f"tb-hls-{h_num}p",
+                    "url": s_u,
+                    "ext": "mp4",
+                    "height": h_num,
+                    "filesize": est_sz,
+                    "vcodec": "h264",
+                    "acodec": "aac",
+                    "_is_http": False,
+                    "_inline_m3u8": txt,
+                    "_is_hls_stream": True,
+                }
+            return None
+
+        probe_specs = [
+            (1080, ("M3U8_AUTO_1080",)),
+            (720, ("M3U8_AUTO_720",)),
+            (480, ("M3U8_AUTO_480", "M3U8_FLV_264_480")),
+            (360, ("M3U8_AUTO_360", "M3U8_FLV_264_360")),
+        ]
+        if uk and shareid and fs_id:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [pool.submit(_probe_tb_stream, h_n, stypes) for h_n, stypes in probe_specs]
+                for fut in as_completed(futs):
+                    res_f = fut.result()
+                    if res_f:
+                        # একই height-এ dlink থাকলে dlink-কে অগ্রাধিকার দেওয়া
+                        if not any(f["height"] == res_f["height"] and f.get("_is_http") for f in formats):
+                            formats.append(res_f)
+
+        if not formats:
+            size_txt = _format_size(orig_size) if orig_size else "অজানা"
+            raise DomainNoticeError(
+                f"⚠️ <b>TeraBox ফাইল পাওয়া গেছে, কিন্তু সরাসরি স্ট্রিম আনলক হয়নি!</b>\n\n"
+                f"🎬 <b>ফাইল:</b> <code>{html.escape(title_raw[:120])}</code>\n"
+                f"📦 <b>সাইজ:</b> {size_txt}\n\n"
+                f"💡 <b>সমাধান:</b> ব্রাউজারে <code>1024terabox.com</code>-এ লগইন করে Cookie-Editor → Netscape ফরম্যাটে কুকিজ (<code>ndus</code>) কপি করে চ্যাটে পেস্ট করলে অরিজিনাল ফুল-HD ডাউনলোড আনলক হবে!"
+            )
+
+        formats.sort(key=lambda x: (int(x.get("height") or 0), 1 if x.get("_is_http") else 0))
+        best_fmt = _pick_best_under_2gb_format(formats, SAFE_SINGLE_VIDEO_BYTES, duration) or formats[-1]
+        logger.info(
+            "✅ TeraBox এক্সট্র্যাকশন সফল: surl=%s title=%s qualities=%s auto_<2GB=%dp (auth=%s)",
+            win_surl, title[:40], [f["height"] for f in formats], best_fmt["height"], has_auth_cookie,
+        )
+        return {
+            "title": title,
+            "duration": int(duration) if duration > 0 else None,
+            "thumbnail": thumb,
+            "formats": formats,
+            "direct_url": best_fmt["url"],
+            "referer": win_referer,
+            "is_manifest": False,
+            "extra_cookies": ck_snapshot,
+        }
+    finally:
+        with contextlib.suppress(Exception):
+            sess.close()
+
+
+# ---------------------------------------------------------------------------
+# www.diskwala.com / dskw.us ফুল এক্সট্র্যাক্টর
+# ---------------------------------------------------------------------------
+DISKWALA_DOMAINS = {
+    "diskwala.com", "diskwala.net", "dskw.us",
+    "filecrush.com", "filecrush.net", "filesadda.com", "filesadda.net",
+}
+DISKWALA_API_BASE = "https://udapi.diskwala.com/api/v1"
+
+
+def _is_diskwala_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host.startswith("www."):
+        host = host[4:]
+    return host in DISKWALA_DOMAINS or _host_base_domain(host) in DISKWALA_DOMAINS
+
+
+def _extract_diskwala_id(url: str) -> tuple[Optional[str], str]:
+    """DiskWala URL থেকে (id_or_code, kind) বের করে। kind: 'file' | 'playlist' | 'creator' | 'short'."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return None, "file"
+    host = (parsed.hostname or "").lower().lstrip("www.")
+    path = (parsed.path or "").strip("/")
+    parts = [p for p in path.split("/") if p]
+    if host == "dskw.us" and parts:
+        return parts[0], "short"
+    if len(parts) >= 2:
+        prefix = parts[0].lower()
+        val = parts[1]
+        if prefix == "c":
+            return val, "short"
+        if prefix == "playlist":
+            return val, "playlist"
+        if prefix == "creator":
+            return val, "creator"
+        if prefix in ("app", "v", "share", "sharing", "file", "files", "view", "s", "web"):
+            return val, "file"
+    if len(parts) == 1 and re.fullmatch(r"[A-Za-z0-9_-]{8,64}", parts[0]):
+        return parts[0], "file"
+    return None, "file"
+
+
+def _load_diskwala_cookies() -> dict[str, str]:
+    """ACTIVE_COOKIES_FILE বা DISKWALA_COOKIE থেকে DiskWala সেশন কুকি লোড করে।"""
+    out: dict[str, str] = {}
+    env_ck = (os.environ.get("DISKWALA_COOKIE") or "").strip()
+    if env_ck:
+        for part in env_ck.replace("Cookie:", "").replace("cookie:", "").split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() and v.strip():
+                    out[k.strip()] = v.strip()
+    if ACTIVE_COOKIES_FILE and os.path.exists(ACTIVE_COOKIES_FILE):
+        with contextlib.suppress(Exception):
+            raw = Path(ACTIVE_COOKIES_FILE).read_text(encoding="utf-8", errors="ignore")
+            for c in _parse_netscape_cookies(raw):
+                dom = (c.get("domain") or "").lower()
+                if any(k in dom for k in ("diskwala", "filecrush", "filesadda")):
+                    if c.get("name") and c.get("value"):
+                        out[c["name"]] = c["value"]
+    return out
+
+
+def _find_media_url_in_json(obj, depth: int = 0) -> Optional[str]:
+    if depth > 8 or obj is None:
+        return None
+    if isinstance(obj, dict):
+        priority_keys = (
+            "downloadUrl", "downloadURL", "download_url", "downloadLink", "download_link",
+            "signedUrl", "signedURL", "signed_url", "presignedUrl", "presigned_url",
+            "directUrl", "direct_url", "streamUrl", "stream_url", "mediaUrl", "media_url",
+            "fileUrl", "file_url", "hlsUrl", "hls_url", "videoUrl", "video_url", "url", "link",
+        )
+        for k in priority_keys:
+            v = obj.get(k)
+            if isinstance(v, str) and v.startswith(("http://", "https://")):
+                low = v.lower()
+                if any(bad in low for bad in ("/p_p.", "avatar", "thumb", "poster", "play.google.com", "apps.apple.com", "diskwala.com/app/", "diskwala.com/c/")):
+                    continue
+                return v
+        for v in obj.values():
+            found = _find_media_url_in_json(v, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for it in obj:
+            found = _find_media_url_in_json(it, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def _find_s3_key_in_json(obj, target_id: str = "", depth: int = 0) -> Optional[str]:
+    if depth > 8 or obj is None:
+        return None
+    if isinstance(obj, dict):
+        oid = str(obj.get("_id") or obj.get("id") or "")
+        if not target_id or oid == target_id:
+            for k in ("s3Key", "s3_key", "fileKey", "objectKey"):
+                v = obj.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+        for v in obj.values():
+            found = _find_s3_key_in_json(v, target_id, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for it in obj:
+            found = _find_s3_key_in_json(it, target_id, depth + 1)
+            if found:
+                return found
+    return None
+
+
+def _fallback_diskwala_extract(url: str) -> Optional[dict]:
+    """
+    www.diskwala.com (/app/<id>, /share/<id>, /c/<code>, dskw.us/<code> ইত্যাদি) এক্সট্র্যাক্টর।
+    পাবলিক temp_info API, কাস্টম DiskWala সেশন কুকিজ (/file/sign ও /file/s3/presign) এবং HTML স্নিফার সমর্থন করে।
+    """
+    item_id, kind = _extract_diskwala_id(url)
+    if not item_id:
+        raise DomainNoticeError(
+            "❌ <b>সঠিক DiskWala লিংক আইডি পাওয়া যায়নি!</b>\n\n"
+            "💡 অনুগ্রহ করে সম্পূর্ণ DiskWala ফাইল লিংক পাঠান, যেমন: <code>https://www.diskwala.com/app/...</code>"
+        )
+
+    proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    dw_cookies = _load_diskwala_cookies()
+    hdrs = {
+        "User-Agent": ua,
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Origin": "https://www.diskwala.com",
+        "Referer": url,
+    }
+
+    sess = requests.Session()
+    if proxies:
+        sess.proxies.update(proxies)
+    for k, v in dw_cookies.items():
+        sess.cookies.set(k, v)
+
+    try:
+        # ১. শর্ট কোড (/c/<code> বা dskw.us/<code>) হলে আসল ফাইল আইডিতে রিজল্ভ করা
+        if kind == "short":
+            with contextlib.suppress(Exception):
+                rc = sess.get(f"{DISKWALA_API_BASE}/public/c/{item_id}", headers=hdrs, timeout=12)
+                if rc.status_code == 200:
+                    cd = rc.json()
+                    if isinstance(cd, dict):
+                        resolved_target = cd.get("url") or cd.get("redirectUrl") or cd.get("link") or cd.get("id") or cd.get("fileId")
+                        if isinstance(resolved_target, str) and resolved_target.strip():
+                            if resolved_target.startswith("http"):
+                                new_id, new_kind = _extract_diskwala_id(resolved_target)
+                                if new_id:
+                                    item_id, kind = new_id, new_kind
+                            else:
+                                item_id, kind = resolved_target.strip(), "file"
+
+        # ২. মেটাডেটা ফেচ (temp_info / playlist_info)
+        file_info: dict = {}
+        uploader_info: dict = {}
+        raw_meta: dict = {}
+        endpoint = "/file/playlist_info" if kind == "playlist" else "/file/temp_info"
+        try:
+            rm = sess.post(f"{DISKWALA_API_BASE}{endpoint}", json={"id": item_id}, headers=hdrs, timeout=12)
+            if rm.status_code == 200:
+                raw_meta = rm.json() if rm.text else {}
+                if isinstance(raw_meta, dict):
+                    if kind == "playlist" and isinstance(raw_meta.get("files"), list) and raw_meta["files"]:
+                        vid_candidates = [
+                            x for x in raw_meta["files"]
+                            if isinstance(x, dict) and ("video" in str(x.get("type") or "").lower() or str(x.get("extension") or "").lower() in ("mp4", "mkv", "mov", "webm"))
+                        ]
+                        file_info = max(vid_candidates or raw_meta["files"], key=lambda x: int(x.get("size") or 0))
+                        if file_info.get("_id"):
+                            item_id = str(file_info["_id"])
+                    else:
+                        file_info = raw_meta.get("fileInfo") or raw_meta.get("file") or {}
+                    uploader_info = raw_meta.get("uploader") or {}
+        except Exception as e:
+            logger.warning("DiskWala metadata fetch warning (%s): %s", item_id, e)
+
+        raw_name = str(file_info.get("name") or file_info.get("originalName") or f"DiskWala_{item_id}").strip()
+        ext = str(file_info.get("extension") or "mp4").strip().lstrip(".").lower() or "mp4"
+        file_size = int(file_info.get("size") or file_info.get("sizeBytes") or 0)
+        file_type = str(file_info.get("type") or f"video/{ext}")
+        uploader_name = str(uploader_info.get("name") or "").strip() if isinstance(uploader_info, dict) else ""
+        thumb = None
+        if isinstance(file_info, dict):
+            thumb = file_info.get("thumbnail") or file_info.get("thumb") or file_info.get("poster")
+
+        # ৩. সরাসরি ডাউনলোড/স্ট্রিম URL খোঁজা (temp_info -> /file/sign -> /file/s3/presign -> optional API -> HTML)
+        media_url: Optional[str] = _find_media_url_in_json(raw_meta)
+
+        if not media_url and dw_cookies:
+            for sign_body in ({"id": item_id}, {"fileId": item_id}):
+                try:
+                    rs = sess.post(f"{DISKWALA_API_BASE}/file/sign", json=sign_body, headers=hdrs, timeout=12)
+                    if rs.status_code == 200:
+                        media_url = _find_media_url_in_json(rs.json())
+                        if media_url:
+                            break
+                except Exception:
+                    continue
+
+            if not media_url:
+                s3_key = _find_s3_key_in_json(file_info) or _find_s3_key_in_json(raw_meta, item_id)
+                if not s3_key:
+                    for gbody in ({"page": 1, "limit": 500}, {"page": 1, "size": 500}):
+                        try:
+                            rg = sess.post(f"{DISKWALA_API_BASE}/file/get_files", json=gbody, headers=hdrs, timeout=12)
+                            if rg.status_code == 200:
+                                s3_key = _find_s3_key_in_json(rg.json(), item_id)
+                                if s3_key:
+                                    break
+                        except Exception:
+                            continue
+                if s3_key:
+                    with contextlib.suppress(Exception):
+                        rp = sess.post(
+                            f"{DISKWALA_API_BASE}/file/s3/presign",
+                            json={"method": "GET", "key": s3_key},
+                            headers=hdrs,
+                            timeout=12,
+                        )
+                        if rp.status_code == 200:
+                            media_url = _find_media_url_in_json(rp.json())
+
+        # কাস্টম DISKWALA_RESOLVER_API এনভায়রনমেন্ট ভ্যারিয়েবল থাকলে সেটিও চেক করা
+        custom_dw_api = (os.environ.get("DISKWALA_RESOLVER_API") or "").strip()
+        if not media_url and custom_dw_api:
+            with contextlib.suppress(Exception):
+                r_ext = sess.post(custom_dw_api, json={"url": url, "id": item_id}, timeout=15)
+                if r_ext.status_code == 200:
+                    media_url = _find_media_url_in_json(r_ext.json())
+
+        # ওয়েবপেজ HTML-এ কোনো এমবেডেড .mp4/.m3u8 আছে কিনা শেষ চেষ্টা
+        if not media_url:
+            with contextlib.suppress(Exception):
+                page_html = _http_get_browser(url, use_cookies=bool(dw_cookies))
+                found_html = _extract_media_urls_from_html(page_html, url)
+                if found_html:
+                    media_url = found_html[0]
+
+        if media_url:
+            is_man = ".m3u8" in media_url.lower() or ".mpd" in media_url.lower()
+            est_h = _guess_height_from_filename(raw_name, default_h=720)
+            formats = [
+                {
+                    "format_id": f"dw-{'hls' if is_man else 'http'}-{est_h}p",
+                    "url": media_url,
+                    "ext": ext if ext in ("mp4", "mkv", "webm", "mov") else "mp4",
+                    "height": est_h,
+                    "filesize": file_size or None,
+                    "vcodec": "h264",
+                    "acodec": "aac",
+                    "_is_http": not is_man,
+                }
+            ]
+            logger.info("✅ DiskWala এক্সট্র্যাকশন সফল: id=%s size=%s manifest=%s", item_id, _format_size(file_size) if file_size else "?", is_man)
+            return {
+                "title": raw_name,
+                "duration": None,
+                "thumbnail": thumb,
+                "formats": formats,
+                "direct_url": media_url,
+                "referer": "https://www.diskwala.com/",
+                "is_manifest": is_man,
+            }
+
+        # ডাইরেক্ট স্ট্রিম URL লক করা থাকলে আসল ফাইল মেটাডেটা + স্পষ্ট সমাধান দেখানো
+        size_lbl = _format_size(file_size) if file_size else "অজানা"
+        meta_lines = [
+            f"🎬 <b>ফাইল:</b> <code>{html.escape(raw_name[:120])}</code>",
+            f"📦 <b>সাইজ:</b> {size_lbl} | 🎞️ <b>ফরম্যাট:</b> <code>{html.escape(file_type)}</code>",
+        ]
+        if uploader_name:
+            meta_lines.append(f"👤 <b>আপলোডার:</b> <code>{html.escape(uploader_name)}</code>")
+        meta_block = "\n".join(meta_lines)
+
+        if not dw_cookies:
+            raise DomainNoticeError(
+                "🔒 <b>DiskWala ফাইল শনাক্ত হয়েছে, তবে ডাউনলোড লিংক লগইন/অ্যাপ-লকড!</b>\n\n"
+                f"{meta_block}\n\n"
+                "⚠️ DiskWala সার্ভার লগইন সেশন (<code>/file/sign</code> → HTTP 401) ও অ্যাপ সিগনেচার (<code>x-dw-sig</code>) ছাড়া সরাসরি CDN ভিডিও ফাইল দেয় না।\n"
+                "💡 <b>সমাধান:</b> ব্রাউজারে <code>www.diskwala.com</code>-এ লগইন করে Cookie-Editor → Netscape ফরম্যাটে কুকিজ কপি করে এই চ্যাটে পেস্ট করে আবার চেষ্টা করুন (পাবলিক সাইনযোগ্য ফাইল হলে সরাসরি ডাউনলোড হবে)।"
+            )
+        raise DomainNoticeError(
+            "🔒 <b>DiskWala ফাইলটি শুধুমাত্র DiskWala অ্যাপে (x-dw-sig) লক করা!</b>\n\n"
+            f"{meta_block}\n\n"
+            "⚠️ আপনার DiskWala কুকিজ দিয়েও সার্ভার এই ফাইলটির ওয়েব ডাউনলোড URL দেয়নি (থার্ড-পার্টি আপলোডারের ফাইলের S3 key ও CDN স্ট্রিম শুধু অফিসিয়াল Android/iOS অ্যাপে আনলক হয়)।"
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            sess.close()
+
+
 def _fallback_social_extract(url: str) -> Optional[dict]:
     try:
         host = (urlparse(url).hostname or "").lower()
     except Exception:
         return None
+    if _is_terabox_url(url):
+        return _fallback_terabox_extract(url)
+    if _is_diskwala_url(url):
+        return _fallback_diskwala_extract(url)
     if _is_aylo_portal_url(url):
         return _fallback_aylo_member_extract(url)
     if "facebook.com" in host or "fb.watch" in host:
@@ -2611,6 +3664,8 @@ def _try_turbo_http_download(
     extra_opts: dict,
     custom_referer: Optional[str] = None,
     use_cookies: bool = False,
+    remux_ts_to_mp4: bool = False,
+    extra_cookies: Optional[dict[str, str]] = None,
 ) -> bool:
     """
     সিঙ্গেল-ফাইল HTTP MP4/ভিডিও স্ট্রিমের জন্য ২৪-কানেকশন প্যারালাল Range: ডাউনলোডার (Linux pwrite + জিরো-কপি 512KB readinto)।
@@ -2621,12 +3676,14 @@ def _try_turbo_http_download(
         return False
     stem_base = outtmpl.replace(".%(ext)s", "")
     hooks = extra_opts.get("progress_hooks") or []
-    req_fmt = str(extra_opts.get("format") or "")
+    req_mode = str(extra_opts.get("_req_mode") or "")
+    raw_fmt = extra_opts.get("format")
+    req_fmt = raw_fmt if isinstance(raw_fmt, str) else ""
     postprocessors = extra_opts.get("postprocessors") or []
     pp_args = (extra_opts.get("postprocessor_args") or {}).get("default") or []
 
-    is_audio_only = any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
-    is_novoice = "-an" in pp_args or req_fmt == "bestvideo/best"
+    is_audio_only = req_mode == "audio" or any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
+    is_novoice = req_mode == "novoice" or "-an" in pp_args or req_fmt == "bestvideo/best"
 
     def _emit_hook(downloaded: int, total: int, speed: float, eta: Optional[float]) -> None:
         d = {
@@ -2660,6 +3717,13 @@ def _try_turbo_http_download(
         with contextlib.suppress(Exception):
             cj = http.cookiejar.MozillaCookieJar(ACTIVE_COOKIES_FILE)
             cj.load(ignore_discard=True, ignore_expires=True)
+    if extra_cookies:
+        if cj is None:
+            cj = requests.cookies.RequestsCookieJar()
+            for ek, ev in extra_cookies.items():
+                cj.set(ek, ev)
+        else:
+            hdrs["Cookie"] = "; ".join(f"{ek}={ev}" for ek, ev in extra_cookies.items())
     proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
 
     try:
@@ -2866,6 +3930,13 @@ def _try_turbo_http_download(
             _run_ffmpeg(["-threads", "2", "-i", str(raw_path), "-c:v", "copy", "-an", str(out_nv)])
             raw_path.unlink(missing_ok=True)
             _drop_path_page_cache(out_nv, sync_first=True)
+        elif remux_ts_to_mp4 and FFMPEG_AVAILABLE:
+            out_vid = Path(f"{stem_base}.mp4")
+            _run_ffmpeg(
+                ["-threads", "2", "-fflags", "+genpts", "-i", str(raw_path), "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(out_vid)]
+            )
+            raw_path.unlink(missing_ok=True)
+            _drop_path_page_cache(out_vid, sync_first=True)
         else:
             u_ext = Path(urlparse(final_url).path or "").suffix.lower()
             real_ext = u_ext if u_ext in (".mp4", ".mkv", ".webm", ".mov") else ".mp4"
@@ -2893,6 +3964,8 @@ def _try_turbo_hls_download(
     extra_opts: dict,
     custom_referer: Optional[str] = None,
     use_cookies: bool = False,
+    inline_m3u8: Optional[str] = None,
+    extra_cookies: Optional[dict[str, str]] = None,
 ) -> bool:
     """
     ২৮-থ্রেড কিপ-অ্যালাইভ Turbo HLS (.m3u8) ডাউনলোডার + অন-দ্য-ফ্লাই লাইভ স্ট্রিমিং পাইপ মাক্সার (~০.১ সেকেন্ডে তাৎক্ষণিক ফিনিশ!)।
@@ -2905,12 +3978,15 @@ def _try_turbo_hls_download(
         return False
     stem_base = outtmpl.replace(".%(ext)s", "")
     hooks = extra_opts.get("progress_hooks") or []
-    req_fmt = str(extra_opts.get("format") or "")
+    req_mode = str(extra_opts.get("_req_mode") or "")
+    req_quality = str(extra_opts.get("_req_quality") or "")
+    raw_fmt = extra_opts.get("format")
+    req_fmt = raw_fmt if isinstance(raw_fmt, str) else ""
     postprocessors = extra_opts.get("postprocessors") or []
     pp_args = (extra_opts.get("postprocessor_args") or {}).get("default") or []
 
-    is_audio_only = any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
-    is_novoice = "-an" in pp_args or req_fmt == "bestvideo/best"
+    is_audio_only = req_mode == "audio" or any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
+    is_novoice = req_mode == "novoice" or "-an" in pp_args or req_fmt == "bestvideo/best"
 
     def _emit_hook(downloaded: int, total: int, speed: float, eta: Optional[float]) -> None:
         d = {
@@ -2943,6 +4019,13 @@ def _try_turbo_hls_download(
         with contextlib.suppress(Exception):
             cj = http.cookiejar.MozillaCookieJar(ACTIVE_COOKIES_FILE)
             cj.load(ignore_discard=True, ignore_expires=True)
+    if extra_cookies:
+        if cj is None:
+            cj = requests.cookies.RequestsCookieJar()
+            for ek, ev in extra_cookies.items():
+                cj.set(ek, ev)
+        else:
+            hdrs["Cookie"] = "; ".join(f"{ek}={ev}" for ek, ev in extra_cookies.items())
     proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
 
     def _get_manifest_with_retry(m_u: str) -> Optional[requests.Response]:
@@ -2964,19 +4047,21 @@ def _try_turbo_hls_download(
         return None
 
     try:
-        r_m = _get_manifest_with_retry(manifest_url)
-        if r_m is None or r_m.status_code != 200:
-            return False
-        m_text = r_m.text or ""
-        base_m_url = r_m.url or manifest_url
+        if inline_m3u8 and inline_m3u8.lstrip().startswith("#EXTM3U"):
+            m_text = inline_m3u8
+            base_m_url = manifest_url
+        else:
+            r_m = _get_manifest_with_retry(manifest_url)
+            if r_m is None or r_m.status_code != 200:
+                return False
+            m_text = r_m.text or ""
+            base_m_url = r_m.url or manifest_url
 
-        # যদি এটি Master Playlist হয় (#EXT-X-STREAM-INF), তাহলে যদি আলাদা #EXT-X-MEDIA অডিও ট্র্যাক থাকে তবে yt-dlp কে দেওয়া;
-        # আর muxed স্ট্রিম হলে সেরা রেজুলেশন ভ্যারিয়েন্টটি বেছে নেওয়া।
+        # যদি এটি Master Playlist হয় (#EXT-X-STREAM-INF), তাহলে আলাদা #EXT-X-MEDIA অডিও ট্র্যাক থাকলে yt-dlp কে দেওয়া;
+        # আর muxed স্ট্রিম হলে অটো <2GB সর্বোচ্চ রেজুলেশন (বা ইউজারের নির্দিষ্ট height) ভ্যারিয়েন্টটি বেছে নেওয়া।
         if "#EXT-X-STREAM-INF" in m_text:
             if "#EXT-X-MEDIA:TYPE=AUDIO" in m_text and 'URI="' in m_text:
                 return False
-            m_cap = re.search(r"height<=(\d+)", req_fmt)
-            cap_h = int(m_cap.group(1)) if m_cap else (1080 if "best" in req_fmt else 9999)
             variants: list[tuple[int, int, str]] = []
             lines_m = [ln.strip() for ln in m_text.splitlines() if ln.strip()]
             for idx_l, ln in enumerate(lines_m):
@@ -2991,14 +4076,53 @@ def _try_turbo_hls_download(
                     variants.append((vh, bw, urljoin(base_m_url, nxt)))
             if not variants:
                 return False
-            under_v = [v for v in variants if v[0] == 0 or v[0] <= cap_h]
-            chosen = sorted(under_v or variants, key=lambda x: (x[0], x[1]))[-1]
+
+            variants.sort(key=lambda x: (x[0], x[1]))
+            m_cap = re.search(r"height<=(\d+)", req_fmt)
+            explicit_h = int(m_cap.group(1)) if m_cap else (int(req_quality) if req_quality.isdigit() else 0)
+            cached_sub_url: Optional[str] = None
+            cached_sub_text: Optional[str] = None
+
+            if explicit_h > 0:
+                under_v = [v for v in variants if v[0] == 0 or v[0] <= explicit_h]
+                chosen = (under_v or variants)[-1]
+            else:
+                # অটো কোয়ালিটি ("best"): মোট duration × BANDWIDTH দিয়ে প্রতিটি ভ্যারিয়েন্টের সাইজ মেপে <2GB সর্বোচ্চ রেজুলেশন বাছাই!
+                est_dur = float(extra_opts.get("_expected_duration") or 0.0)
+                if est_dur <= 0 and any(v[1] > 0 for v in variants):
+                    probe_v = variants[-1]
+                    r_p = _get_manifest_with_retry(probe_v[2])
+                    if r_p is not None and r_p.status_code == 200 and r_p.text:
+                        cached_sub_url = r_p.url or probe_v[2]
+                        cached_sub_text = r_p.text
+                        est_dur = sum(float(x) for x in re.findall(r"#EXTINF:([\d.]+)", cached_sub_text))
+                if est_dur > 0 and any(v[1] > 0 for v in variants):
+                    under_2gb = [
+                        v for v in variants
+                        if v[1] > 0 and int((v[1] / 8.0) * est_dur * 1.03) <= SAFE_SINGLE_VIDEO_BYTES
+                    ]
+                    if under_2gb:
+                        chosen = under_2gb[-1]
+                        logger.info(
+                            "🎯 HLS স্মার্ট <2GB সিলেক্টর: %dp (~%.1f MB, dur=%.0fs)",
+                            chosen[0], ((chosen[1] / 8.0) * est_dur * 1.03) / (1024 * 1024), est_dur,
+                        )
+                    else:
+                        chosen = variants[0]
+                else:
+                    le_1080 = [v for v in variants if v[0] == 0 or v[0] <= 1080]
+                    chosen = (le_1080 or variants)[-1]
+
             base_m_url = chosen[2]
-            r_sub = _get_manifest_with_retry(base_m_url)
-            if r_sub is None or r_sub.status_code != 200:
-                return False
-            m_text = r_sub.text or ""
-            base_m_url = r_sub.url or base_m_url
+            if cached_sub_text is not None and chosen[2] == variants[-1][2]:
+                m_text = cached_sub_text
+                base_m_url = cached_sub_url or base_m_url
+            else:
+                r_sub = _get_manifest_with_retry(base_m_url)
+                if r_sub is None or r_sub.status_code != 200:
+                    return False
+                m_text = r_sub.text or ""
+                base_m_url = r_sub.url or base_m_url
 
         # এনক্রিপ্টেড (#EXT-X-KEY), fMP4 (#EXT-X-MAP), বাইট-রেঞ্জ বা লাইভ স্ট্রিম হলে yt-dlp তে ফলব্যাক
         if (
@@ -3445,26 +4569,69 @@ def _download_from_fallback_info(fb_info: dict, extra_opts: dict) -> dict:
     target_url = fb_info.get("direct_url")
     ref = fb_info.get("referer")
     is_manifest = bool(fb_info.get("is_manifest"))
-    req_fmt = str(extra_opts.get("format") or "")
+    fb_extra_cookies = fb_info.get("extra_cookies") if isinstance(fb_info.get("extra_cookies"), dict) else None
+    req_mode = str(extra_opts.get("_req_mode") or "")
+    req_quality = str(extra_opts.get("_req_quality") or "")
+    raw_fmt = extra_opts.get("format")
+    req_fmt = raw_fmt if isinstance(raw_fmt, str) else ""
     outtmpl_str = str(extra_opts.get("outtmpl") or "")
     use_c = _cookies_usable_for_url(ref or target_url or "")
 
-    if not is_manifest:
+    eff_opts = dict(extra_opts)
+    if fb_info.get("duration") and not eff_opts.get("_expected_duration"):
+        eff_opts["_expected_duration"] = float(fb_info["duration"])
+
+    chosen_fmt: Optional[dict] = None
+    if not is_manifest and formats:
         m_h = re.search(r"height<=(\d+)", req_fmt)
-        if m_h and formats:
-            max_h = int(m_h.group(1))
+        max_h = int(m_h.group(1)) if m_h else (int(req_quality) if req_quality.isdigit() else 0)
+        if max_h > 0:
             under = [f for f in formats if (f.get("height") or 0) <= max_h and f.get("url")]
             if under:
-                target_url = sorted(under, key=lambda x: x.get("height") or 0, reverse=True)[0]["url"]
+                chosen_fmt = sorted(under, key=lambda x: (x.get("height") or 0, 1 if x.get("_is_http") else 0), reverse=True)[0]
+        elif req_quality == "best" or not max_h:
+            chosen_fmt = _pick_best_under_2gb_format(formats, SAFE_SINGLE_VIDEO_BYTES, float(fb_info.get("duration") or 0))
+        if chosen_fmt and chosen_fmt.get("url"):
+            target_url = chosen_fmt["url"]
 
-        if target_url and ".m3u8" not in target_url.lower() and ".mpd" not in target_url.lower():
-            if _try_turbo_http_download(target_url, extra_opts, custom_referer=ref, use_cookies=use_c):
+    inline_m3u8 = chosen_fmt.get("_inline_m3u8") if isinstance(chosen_fmt, dict) else None
+    remux_ts = bool(chosen_fmt.get("_remux_ts_to_mp4")) if isinstance(chosen_fmt, dict) else False
+    is_hls_fmt = bool(
+        inline_m3u8
+        or (isinstance(chosen_fmt, dict) and chosen_fmt.get("_is_hls_stream"))
+        or (target_url and (".m3u8" in target_url.lower() or "/share/streaming" in target_url.lower()))
+    )
+
+    if not is_manifest:
+        if is_hls_fmt and target_url:
+            if _try_turbo_hls_download(
+                target_url,
+                eff_opts,
+                custom_referer=ref,
+                use_cookies=use_c,
+                inline_m3u8=inline_m3u8,
+                extra_cookies=fb_extra_cookies,
+            ):
                 return fb_info
-        elif target_url and ".m3u8" in target_url.lower():
-            if _try_turbo_hls_download(target_url, extra_opts, custom_referer=ref, use_cookies=use_c):
+        elif target_url and ".mpd" not in target_url.lower():
+            if _try_turbo_http_download(
+                target_url,
+                eff_opts,
+                custom_referer=ref,
+                use_cookies=use_c,
+                remux_ts_to_mp4=remux_ts,
+                extra_cookies=fb_extra_cookies,
+            ):
                 return fb_info
-    elif target_url and ".m3u8" in target_url.lower():
-        if _try_turbo_hls_download(target_url, extra_opts, custom_referer=ref, use_cookies=use_c):
+    elif target_url and (".m3u8" in target_url.lower() or "/share/streaming" in target_url.lower()):
+        if _try_turbo_hls_download(
+            target_url,
+            eff_opts,
+            custom_referer=ref,
+            use_cookies=use_c,
+            inline_m3u8=inline_m3u8,
+            extra_cookies=fb_extra_cookies,
+        ):
             return fb_info
 
     _purge_partial_frag_files(outtmpl_str)
@@ -3474,30 +4641,28 @@ def _download_from_fallback_info(fb_info: dict, extra_opts: dict) -> dict:
         url=target_url,
         custom_referer=ref,
     )
+    if fb_extra_cookies:
+        dl_opts.setdefault("http_headers", {})["Cookie"] = "; ".join(f"{ek}={ev}" for ek, ev in fb_extra_cookies.items())
     for k in ("outtmpl", "progress_hooks", "postprocessors", "merge_output_format"):
-        if k in extra_opts:
-            dl_opts[k] = extra_opts[k]
+        if k in eff_opts:
+            dl_opts[k] = eff_opts[k]
 
     if target_url and "project1content.com" in target_url:
         # CDN রেট-লিমিট (HTTP 429) ও .part-Frag মিসিং এড়াতে নিরাপদ ৪-কানেকশন ফ্র্যাগমেন্ট ফলব্যাক
         dl_opts["concurrent_fragment_downloads"] = 4
 
-    if is_manifest and req_fmt:
-        # Quick Download ("best") এ ৪কে (2160p) স্ট্রিম থাকলে ডিফল্টে 1080p ক্যাপ করা যাতে কন্টেইনার ডিস্ক ফুল না হয়;
-        # তবে ইউজার Quality মেনু থেকে নিজে 2160p সিলেক্ট করলে (height<=2160) পূর্ণ 4K ডাউনলোড হবে।
-        has_4k = any((f.get("height") or 0) > 1080 for f in formats)
-        has_1080 = any(720 <= (f.get("height") or 0) <= 1080 for f in formats)
-        if has_4k and has_1080 and req_fmt == "bestvideo+bestaudio/bestvideo/bestaudio/best":
-            dl_opts["format"] = "bestvideo[height<=1080]+bestaudio/best[height<=1080]/bestvideo+bestaudio/best"
-        else:
-            dl_opts["format"] = req_fmt
+    if is_manifest:
+        if req_mode in ("video", "novoice") and req_quality == "best":
+            dl_opts["format"] = _make_ytdlp_smart_2gb_selector(req_mode, SAFE_SINGLE_VIDEO_BYTES)
+        elif raw_fmt:
+            dl_opts["format"] = raw_fmt
     else:
-        dl_opts["format"] = "bestaudio/best" if "bestaudio/best" == req_fmt else "best"
-        if req_fmt == "bestvideo/best":
+        dl_opts["format"] = "bestaudio/best" if (req_mode == "audio" or req_fmt == "bestaudio/best") else "best"
+        if req_mode == "novoice" or req_fmt == "bestvideo/best":
             dl_opts["postprocessor_args"] = {"default": ["-loglevel", "error", "-nostats", "-an"]}
 
     try:
-        with yt_dlp.YoutubeDL(dl_opts) as ydl:
+        with yt_dlp.YoutubeDL(_ydl_clean_opts(dl_opts)) as ydl:
             ydl.extract_info(target_url, download=True)
     except DownloadCancelledError:
         raise
@@ -3507,7 +4672,7 @@ def _download_from_fallback_info(fb_info: dict, extra_opts: dict) -> dict:
             logger.warning("yt-dlp fragment fallback retry after cleanup (%s)", err_s[:160])
             _purge_partial_frag_files(outtmpl_str)
             time.sleep(4.0)
-            retry_opts = {**dl_opts, "concurrent_fragment_downloads": 2}
+            retry_opts = {**_ydl_clean_opts(dl_opts), "concurrent_fragment_downloads": 2}
             with yt_dlp.YoutubeDL(retry_opts) as ydl_r:
                 ydl_r.extract_info(target_url, download=True)
         else:
@@ -3545,9 +4710,21 @@ def _run_ydl(url: str, extra_opts: dict, download: bool, prefer_best_quality: bo
     """
     url, custom_referer = _unpack_stored_url(url)
 
-    # site-ma.* React SPA সাইটে yt-dlp এর নেটিভ এক্সট্র্যাক্টর নেই — সরাসরি ডেডিকেটেড API এক্সট্র্যাক্টর চালানো
+    # site-ma.* React SPA, 1024TeraBox ও DiskWala-তে yt-dlp-এর নেটিভ এক্সট্র্যাক্টর নেই — সরাসরি ডেডিকেটেড API এক্সট্র্যাক্টর চালানো
     if _is_aylo_site_ma_url(url):
         fb_info = (_get_cached_extract_info(url) if download else None) or _fallback_aylo_member_extract(url)
+        if fb_info:
+            _put_cached_extract_info(url, fb_info)
+            return _download_from_fallback_info(fb_info, extra_opts) if download else fb_info
+
+    if _is_terabox_url(url):
+        fb_info = (_get_cached_extract_info(url) if download else None) or _fallback_terabox_extract(url)
+        if fb_info:
+            _put_cached_extract_info(url, fb_info)
+            return _download_from_fallback_info(fb_info, extra_opts) if download else fb_info
+
+    if _is_diskwala_url(url):
+        fb_info = (_get_cached_extract_info(url) if download else None) or _fallback_diskwala_extract(url)
         if fb_info:
             _put_cached_extract_info(url, fb_info)
             return _download_from_fallback_info(fb_info, extra_opts) if download else fb_info
@@ -3623,7 +4800,7 @@ def _run_ydl(url: str, extra_opts: dict, download: bool, prefer_best_quality: bo
             | extra_opts
         )
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            with yt_dlp.YoutubeDL(_ydl_clean_opts(opts)) as ydl:
                 info = _enrich_manifest_metadata(url, ydl.extract_info(url, download=download))
         except DownloadError as e:
             last_err = e
@@ -3679,9 +4856,11 @@ def _download_sync(url: str, ydl_opts: dict) -> Optional[str]:
 
 
 def _format_opts_for(mode: str, quality: str) -> dict:
-    """mode: 'audio' | 'novoice' | 'video' এর জন্য yt-dlp format অপশন তৈরি করে।"""
+    """mode: 'audio' | 'novoice' | 'video' এর জন্য yt-dlp format অপশন তৈরি করে (অটো মোডে <2GB সর্বোচ্চ রেজুলেশন)।"""
     if mode == "audio":
         return {
+            "_req_mode": "audio",
+            "_req_quality": quality,
             "format": "bestaudio/best",
             "postprocessors": [
                 {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
@@ -3690,15 +4869,24 @@ def _format_opts_for(mode: str, quality: str) -> dict:
     if mode == "novoice":
         # আলাদা video-only ট্র্যাক না থাকলেও (যেমন muxed HLS .m3u8) -an দিয়ে অডিও মুছে ফেলা নিশ্চিত করা
         return {
-            "format": "bestvideo/best",
+            "_req_mode": "novoice",
+            "_req_quality": quality,
+            "format": _make_ytdlp_smart_2gb_selector("novoice", SAFE_SINGLE_VIDEO_BYTES),
             "merge_output_format": "mp4",
             "postprocessor_args": {"default": ["-loglevel", "error", "-nostats", "-an"]},
         }
 
     # mode == "video" (অডিওসহ)
     if quality == "best":
-        return {"format": "bestvideo+bestaudio/bestvideo/bestaudio/best", "merge_output_format": "mp4"}
+        return {
+            "_req_mode": "video",
+            "_req_quality": "best",
+            "format": _make_ytdlp_smart_2gb_selector("video", SAFE_SINGLE_VIDEO_BYTES),
+            "merge_output_format": "mp4",
+        }
     return {
+        "_req_mode": "video",
+        "_req_quality": str(quality),
         "format": f"bestvideo[height<={quality}]+bestaudio/best[height<={quality}]/bestvideo+bestaudio/best",
         "merge_output_format": "mp4",
     }
@@ -4044,25 +5232,23 @@ async def _maintenance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 # ---------------------------------------------------------------------------
 WELCOME_TEXT = (
     "স্বাগতম! 👋\n\n"
-    "Facebook, Instagram, TikTok, YouTube সহ ১৮০০+ প্ল্যাটফর্মের একটি বা একসাথে একাধিক (Bulk) "
-    "ভিডিও লিংক এখানে পাঠান — আমি একের পর এক (সর্বোচ্চ ৫ স্লট Queue) সুপার-ফাস্ট মাল্টি-থ্রেড স্পিডে "
-    "ডাউনলোড ও আপলোড করে দেব, এবং প্রতিটির সাথেই আলাদা ❌ Cancel বাটন থাকবে!\n\n"
+    "Facebook, Instagram, TikTok, YouTube, 1024TeraBox, DiskWala সহ ১৮০০+ প্ল্যাটফর্মের একটি বা একসাথে একাধিক (Bulk) "
+    "ভিডিও লিংক এখানে পাঠান — অটো মোডে ২GB-এর নিচে সর্বোচ্চ HD রেজুলেশন নিজে বেছে নিয়ে ১টি সিঙ্গেল ফাইল হিসেবে "
+    "সুপার-ফাস্ট স্পিডে ডাউনলোড ও আপলোড করে দেব!\n\n"
     "ফিচার তালিকা দেখতে /help লিখুন।"
 )
 
 HELP_TEXT = (
     "🛠️ <b>ফিচার তালিকা</b>\n\n"
-    "🎬 ভিডিও ডাউনলোড — quality সিলেক্ট করে (144p থেকে Best পর্যন্ত)\n"
-    "📦 ৫-স্লট ওভারলোড-প্রুফ কিউ — একসাথে সর্বোচ্চ ৫টি টাস্ক (১টি রানিং + ৪টি ওয়েটিং) ১-বাই-১ সুপার-ফাস্ট প্রসেসিং\n"
+    "🎯 স্মার্ট অটো কোয়ালিটি — যেকোনো ভিডিওতে ২GB-এর নিচে সর্বোচ্চ রেজুলেশন অটো-সিলেক্ট করে যাতে পার্ট না ভেঙে ১টি পূর্ণ ভিডিও হিসেবে আপলোড হয়\n"
+    "🎬 ম্যানুয়াল কোয়ালিটি — নিজের পছন্দমতো রেজুলেশন (360p থেকে 4K পর্যন্ত) বেছে ডাউনলোড\n"
+    "☁️ 1024TeraBox & DiskWala সাপোর্ট — সব TeraBox মিরর ও DiskWala লিংক সাপোর্ট\n"
+    "📦 ৫-স্লট ওভারলোড-প্রুফ কিউ — একসাথে সর্বোচ্চ ৫টি টাস্ক ১-বাই-১ সুপার-ফাস্ট প্রসেসিং\n"
     "♻️ স্মার্ট অটো-রিজিউম — নেটওয়ার্ক বা ফ্লাড-ওয়েটে আপলোড আটকে গেলে ঠিক সেই চাঙ্ক থেকেই স্বয়ংক্রিয় রিজিউম (+ /resume কমান্ড)\n"
     "❌ ইনস্ট্যান্ট ক্যানসেল — প্রতিটি কিউ ও চলমান ভিডিওর সাথে আলাদা Cancel বাটন (+ /cancelall কমান্ড)\n"
-    "🎵 অডিও-only ডাউনলোড (MP3, 192kbps)\n"
-    "🔇 সাউন্ড ছাড়া ভিডিও\n"
-    "🖼️ থাম্বনেইল ডাউনলোড — সর্বোচ্চ কোয়ালিটিতে\n"
-    "📊 রিয়েল-টাইম স্মুথ অ্যানিমেশন — সাব-ব্লক প্রোগ্রেস বার + লাইভ স্পিড + বাকি সময়\n"
-    "🍪 কুকিজ সাপোর্ট — লগইন/এজ-রেস্ট্রিক্টেড কনটেন্ট (/cookies)\n"
-    "⚡ ২৮-থ্রেড লাইভ-পাইপ HLS + ২৪x Range ডাউনলোড ও ৩২x৫ FastTelethon v6 আপলোড (uvloop + cryptg)\n"
-    "📦 বড় ফাইল (~২GB পর্যন্ত সিঙ্গেল ফাইল, এর বড় হলে লসলেস মাল্টি-পার্ট)\n\n"
+    "🎵 অডিও-only ডাউনলোড (MP3, 192kbps) | 🔇 সাউন্ড ছাড়া ভিডিও | 🖼️ থাম্বনেইল\n"
+    "🍪 কুকিজ সাপোর্ট — লগইন/প্রাইভেট কনটেন্ট (চ্যাটে Netscape কুকিজ পেস্ট করলে অটো-সেভ ও মেসেজ ডিলিট)\n"
+    "⚡ ২৮-থ্রেড লাইভ-পাইপ HLS + ২৪x Range ডাউনলোড ও ৩২x৫ FastTelethon v6 আপলোড\n\n"
     "ব্যবহার: একটি বা একসাথে একাধিক ভিডিও লিংক পাঠান, বাকিটা বাটনে ক্লিক করেই হয়ে যাবে।"
 )
 
@@ -4168,6 +5354,33 @@ def _resolve_share_url(url: str) -> str:
         # ৫. Twitter / X Links
         elif host in ("x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"):
             return _clean_url_params(url)
+
+        # ৫.৫. 1024TeraBox / TeraBox মিরর (surl ও pwd অক্ষুণ্ণ রাখা)
+        elif _is_terabox_url(url):
+            return _clean_url_params(url, keep_params={"surl", "shorturl", "pwd", "dir"})
+
+        # ৫.৬. DiskWala শর্ট লিংক (dskw.us/<code> বা diskwala.com/c/<code>)
+        elif _is_diskwala_url(url):
+            dw_id, dw_kind = _extract_diskwala_id(url)
+            if dw_kind == "short" and dw_id:
+                try:
+                    rc = requests.get(
+                        f"{DISKWALA_API_BASE}/public/c/{dw_id}",
+                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", "Origin": "https://www.diskwala.com"},
+                        timeout=8,
+                    )
+                    if rc.status_code == 200:
+                        cd = rc.json()
+                        if isinstance(cd, dict):
+                            tgt = cd.get("url") or cd.get("redirectUrl") or cd.get("link")
+                            if isinstance(tgt, str) and tgt.startswith("http"):
+                                return tgt
+                            fid_r = cd.get("id") or cd.get("fileId")
+                            if isinstance(fid_r, str) and fid_r.strip():
+                                return f"https://www.diskwala.com/app/{fid_r.strip()}"
+                except Exception:
+                    pass
+            return url
 
         # ৬. অন্যান্য URL shortener (bit.ly, tinyurl, t.co ইত্যাদি)
         elif any(s in host for s in ("bit.ly", "tinyurl.com", "t.co", "cutt.ly", "shorturl")):
@@ -4375,7 +5588,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         u1, u2 = cleaned_urls[0], cleaned_urls[1]
         u1_man = any(ext in u1.lower() for ext in (".m3u8", ".mpd"))
         u2_man = any(ext in u2.lower() for ext in (".m3u8", ".mpd"))
-        social_domains = ("youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com", "tiktok.com", "x.com", "twitter.com", "site-ma.")
+        social_domains = ("youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com", "tiktok.com", "x.com", "twitter.com", "site-ma.", "terabox", "1024tera", "diskwala", "dskw.us")
         if u2_man and not u1_man and not any(d in u1.lower() for d in social_domains) and ".mp4" not in u1.lower():
             raw_url, referer_url = u2, u1
             is_manifest_referer_pair = True
@@ -4388,7 +5601,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         batch_id = BATCHES.put(cleaned_urls, source_message_id=input_msg_id)
         count = len(cleaned_urls)
         bulk_kb = [
-            [InlineKeyboardButton(f"⚡ সব ডাউনলোড শুরু করুন ({count}টি — Best HD)", callback_data=f"bulk|video|best|{batch_id}")],
+            [InlineKeyboardButton(f"⚡ সব অটো ম্যাক্স HD (<2GB সিঙ্গেল ফাইল — {count}টি)", callback_data=f"bulk|video|best|{batch_id}")],
             [
                 InlineKeyboardButton("🎬 সব 1080p", callback_data=f"bulk|video|1080|{batch_id}"),
                 InlineKeyboardButton("🎬 সব 720p", callback_data=f"bulk|video|720|{batch_id}"),
@@ -4424,7 +5637,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 def _single_download_menu_kb(short_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("⚡ দ্রুত ডাউনলোড (Best Quality)", callback_data=f"dl|video|best|{short_id}")],
+            [InlineKeyboardButton("⚡ অটো ম্যাক্স HD (<2GB সিঙ্গেল ফাইল)", callback_data=f"dl|video|best|{short_id}")],
             [InlineKeyboardButton("🎬 রেজুলেশন পছন্দ করুন (Quality)", callback_data=f"menu|{short_id}")],
             [InlineKeyboardButton("🎵 শুধু অডিও (MP3)", callback_data=f"dl|audio|best|{short_id}")],
             [InlineKeyboardButton("🔇 সাউন্ড ছাড়া ভিডিও", callback_data=f"dl|novoice|best|{short_id}")],
@@ -4612,42 +5825,69 @@ async def show_quality_menu(update: Update, short_id: str) -> None:
 
     title = (info.get("title") or "").strip()
     duration = info.get("duration")
+    dur_f = float(duration or 0.0)
+    raw_formats = info.get("formats") or []
+
+    # অডিও-only সেরা সাইজ হিসাব (যাতে video-only ফরম্যাটের সাথে অডিও সাইজ যোগ করে সঠিক <2GB হিসাব দেখানো যায়)
+    best_audio_sz = 0
+    for f in raw_formats:
+        if f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none"):
+            asz = _estimate_format_bytes(f, dur_f)
+            if asz > best_audio_sz:
+                best_audio_sz = asz
+
     size_by_h: dict[int, int] = {}
-    for f in (info.get("formats") or []):
+    for f in raw_formats:
         h = f.get("height")
         if h and f.get("vcodec") not in (None, "none"):
-            sz = int(f.get("filesize") or f.get("filesize_approx") or 0)
-            if sz > size_by_h.get(h, 0):
+            sz = _estimate_format_bytes(f, dur_f)
+            if sz > 0 and f.get("acodec") in (None, "none") and best_audio_sz > 0:
+                sz += best_audio_sz
+            # একই রেজুলেশনে <2GB ফরম্যাট থাকলে সেটিকে প্রাধান্য দিয়ে সঠিক সাইজ দেখানো
+            prev_sz = size_by_h.get(h, 0)
+            if prev_sz == 0 or (0 < sz <= SAFE_SINGLE_VIDEO_BYTES and (prev_sz > SAFE_SINGLE_VIDEO_BYTES or sz > prev_sz)) or (prev_sz > SAFE_SINGLE_VIDEO_BYTES and 0 < sz < prev_sz):
                 size_by_h[h] = sz
 
     heights = sorted(
         {
             f.get("height")
-            for f in (info.get("formats") or [])
+            for f in raw_formats
             if f.get("height") and f.get("vcodec") not in (None, "none")
         },
         reverse=True,
     )
     info = None  # বড় info dict দ্রুত রেফারেন্স-মুক্ত করা
 
+    # অটো <2GB সিলেক্টর কোন রেজুলেশনটি বেছে নেবে তা শনাক্ত করে ব্যাজ দেখানো
+    auto_pick_h = 0
+    for h in heights:
+        sz_h = size_by_h.get(h, 0)
+        if 0 < sz_h <= SAFE_SINGLE_VIDEO_BYTES:
+            auto_pick_h = h
+            break
+
     header_lines = []
     if title:
         header_lines.append(f"🎬 {title[:120]}")
     if duration:
         header_lines.append(f"⏱️ দৈর্ঘ্য: {_format_eta(duration)}")
+    if auto_pick_h:
+        header_lines.append(f"🎯 অটো ম্যাক্স (<2GB সিঙ্গেল ফাইল): {auto_pick_h}p")
     header_lines.append("কোয়ালিটি বেছে নিন 👇")
     header = "\n".join(header_lines)
 
-    buttons = [
-        [
-            InlineKeyboardButton(
-                f"{h}p (~{_format_size(size_by_h[h])})" if size_by_h.get(h) else f"{h}p",
-                callback_data=f"dl|video|{h}|{short_id}",
-            )
-        ]
-        for h in heights[:QUALITY_OPTIONS_LIMIT]
-    ]
-    buttons.append([InlineKeyboardButton("⭐ দ্রুত সেরা কোয়ালিটি (Recommended)", callback_data=f"dl|video|best|{short_id}")])
+    buttons = []
+    for h in heights[:QUALITY_OPTIONS_LIMIT]:
+        sz_h = size_by_h.get(h, 0)
+        if sz_h > MAX_TELEGRAM_FILE_SIZE:
+            lbl = f"{h}p (~{_format_size(sz_h)} — 📦 পার্ট হবে)"
+        elif sz_h > 0:
+            star = "⭐ " if h == auto_pick_h else ""
+            lbl = f"{star}{h}p (~{_format_size(sz_h)})"
+        else:
+            lbl = f"{h}p"
+        buttons.append([InlineKeyboardButton(lbl, callback_data=f"dl|video|{h}|{short_id}")])
+    buttons.append([InlineKeyboardButton("⭐ অটো ম্যাক্স HD (<2GB সিঙ্গেল ফাইল)", callback_data=f"dl|video|best|{short_id}")])
     buttons.append([InlineKeyboardButton("❌ বাতিল করুন (Cancel)", callback_data="cancelmenu")])
 
     await query.edit_message_text(header, reply_markup=InlineKeyboardMarkup(buttons))
@@ -7260,7 +8500,7 @@ def _pair_or_first_url(urls: list[str]) -> Optional[str]:
         u1, u2 = urls[0], urls[1]
         u1_man = any(ext in u1.lower() for ext in (".m3u8", ".mpd"))
         u2_man = any(ext in u2.lower() for ext in (".m3u8", ".mpd"))
-        social_domains = ("youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com", "tiktok.com", "x.com", "twitter.com", "site-ma.")
+        social_domains = ("youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com", "tiktok.com", "x.com", "twitter.com", "site-ma.", "terabox", "1024tera", "diskwala", "dskw.us")
         if u2_man and not u1_man and not any(d in u1.lower() for d in social_domains) and ".mp4" not in u1.lower():
             return f"{u2}\n{u1}"
         if u1_man and not u2_man and not any(d in u2.lower() for d in social_domains) and ".mp4" not in u2.lower():
@@ -7660,7 +8900,7 @@ def main() -> None:
             POT_PROVIDER_URL = None
 
     def _switch_to_cloud_api(reason: str) -> None:
-        global LOCAL_API_ENABLED, MAX_TELEGRAM_FILE_SIZE, SPLIT_TARGET_SIZE, COMPRESS_TARGET_SIZE
+        global LOCAL_API_ENABLED, MAX_TELEGRAM_FILE_SIZE, SAFE_SINGLE_VIDEO_BYTES, SPLIT_TARGET_SIZE, COMPRESS_TARGET_SIZE
         logger.warning(
             "⚠️ Local Bot API সাময়িকভাবে প্রস্তুত নয় (%s) — তাৎক্ষণিকভাবে অফিসিয়াল ক্লাউড Bot API মোডে সুইচ করা হচ্ছে যাতে বট সাথে সাথে রেসপন্স করে।",
             reason,
@@ -7668,6 +8908,7 @@ def main() -> None:
         LOCAL_API_ENABLED = False
         if not MTPROTO_UPLOAD_ENABLED:
             MAX_TELEGRAM_FILE_SIZE = 49 * 1024 * 1024
+            SAFE_SINGLE_VIDEO_BYTES = int(MAX_TELEGRAM_FILE_SIZE * 0.974)
             SPLIT_TARGET_SIZE = int(MAX_TELEGRAM_FILE_SIZE * 0.92)
             COMPRESS_TARGET_SIZE = int(MAX_TELEGRAM_FILE_SIZE * 0.93)
 
