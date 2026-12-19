@@ -2804,6 +2804,532 @@ def _ydl_clean_opts(opts: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Telegram User Session (Mini-App initData + DiskWala AES-256-GCM + Relay + TeraBox HD)
+# ---------------------------------------------------------------------------
+USER_TG_SESSION_FILE = DOWNLOAD_DIR / "_user_tg_session.txt"
+DISKWALA_MINIAPP_API_BASE = "https://api2.diskwala.net/api/diskwala"
+DISKWALA_MINIAPP_AES_KEY_HEX = os.environ.get(
+    "DISKWALA_AES_KEY_HEX",
+    "e7109544dab612bd5b80b8a427ac474ba5541b9efff7a4ca1c8ef85df2489c23",
+).strip()
+DISKWALA_MINIAPP_BOT = os.environ.get("DISKWALA_BOT_USERNAME", "sky577bot").strip() or "sky577bot"
+DISKWALA_MINIAPP_SHORT = os.environ.get("DISKWALA_APP_SHORT_NAME", "open").strip() or "open"
+DISKWALA_MINIAPP_BOT_ID = os.environ.get("DISKWALA_BOT_ID", "diskwala").strip() or "diskwala"
+TERABOX_MINIAPP_API_URL = "https://apiwala.teradownloader.pro/api/terabox/new"
+
+_TG_USER_LOOP: Optional[asyncio.AbstractEventLoop] = None
+_TG_USER_LOOP_LOCK = threading.Lock()
+_TG_USER_LOOP_READY = threading.Event()
+_TG_USER_CLIENT = None
+_TG_USER_CLIENT_STR: str = ""
+_MINIAPP_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_MINIAPP_TOKEN_LOCK = threading.Lock()
+_MINIAPP_TOKEN_TTL = 2700.0  # ৪৫ মিনিট ক্যাশ
+_PENDING_TGLOGIN: dict[int, dict] = {}
+
+
+def _get_user_tg_session_str() -> str:
+    s = (os.environ.get("USER_TG_SESSION") or os.environ.get("DISKWALA_SESSION") or "").strip()
+    if s:
+        return s
+    if USER_TG_SESSION_FILE.exists():
+        with contextlib.suppress(Exception):
+            s = USER_TG_SESSION_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+            if s:
+                os.environ["USER_TG_SESSION"] = s
+                return s
+    return ""
+
+
+def _save_user_tg_session_str(session_str: str) -> bool:
+    global _TG_USER_CLIENT, _TG_USER_CLIENT_STR
+    clean = (session_str or "").strip()
+    os.environ["USER_TG_SESSION"] = clean
+    if clean:
+        with contextlib.suppress(Exception):
+            USER_TG_SESSION_FILE.write_text(clean, encoding="utf-8")
+            USER_TG_SESSION_FILE.chmod(0o600)
+    else:
+        with contextlib.suppress(OSError):
+            USER_TG_SESSION_FILE.unlink(missing_ok=True)
+    with _MINIAPP_TOKEN_LOCK:
+        _MINIAPP_TOKEN_CACHE.clear()
+    # পুরনো ইউজার ক্লায়েন্ট রিসেট যাতে নতুন সেশন সাথে সাথে চালু হয়
+    if _TG_USER_CLIENT is not None and _TG_USER_LOOP is not None and _TG_USER_LOOP.is_running():
+        old_c = _TG_USER_CLIENT
+        _TG_USER_CLIENT = None
+        _TG_USER_CLIENT_STR = ""
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(old_c.disconnect(), _TG_USER_LOOP).result(timeout=5)
+    else:
+        _TG_USER_CLIENT = None
+        _TG_USER_CLIENT_STR = ""
+    return _sync_cloud_env_var("USER_TG_SESSION", clean)
+
+
+def _get_tg_user_loop() -> asyncio.AbstractEventLoop:
+    global _TG_USER_LOOP
+    if _TG_USER_LOOP is not None and _TG_USER_LOOP.is_running():
+        return _TG_USER_LOOP
+    with _TG_USER_LOOP_LOCK:
+        if _TG_USER_LOOP is None or not _TG_USER_LOOP.is_running():
+            _TG_USER_LOOP_READY.clear()
+
+            def _runner() -> None:
+                global _TG_USER_LOOP
+                lp = asyncio.new_event_loop()
+                asyncio.set_event_loop(lp)
+                _TG_USER_LOOP = lp
+                _TG_USER_LOOP_READY.set()
+                lp.run_forever()
+
+            t = threading.Thread(target=_runner, daemon=True, name="tg-user-miniapp")
+            t.start()
+            _TG_USER_LOOP_READY.wait(timeout=8.0)
+    assert _TG_USER_LOOP is not None
+    return _TG_USER_LOOP
+
+
+async def _ensure_tg_user_client():
+    global _TG_USER_CLIENT, _TG_USER_CLIENT_STR
+    sess_str = _get_user_tg_session_str()
+    if not sess_str or not TELETHON_AVAILABLE or not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
+        raise RuntimeError("USER_TG_SESSION not configured")
+    if _TG_USER_CLIENT is None or _TG_USER_CLIENT_STR != sess_str:
+        if _TG_USER_CLIENT is not None:
+            with contextlib.suppress(Exception):
+                await _TG_USER_CLIENT.disconnect()
+        _TG_USER_CLIENT = TelegramClient(
+            StringSession(sess_str),
+            int(TELEGRAM_API_ID),
+            TELEGRAM_API_HASH,
+            connection_retries=3,
+            request_retries=3,
+            timeout=20,
+        )
+        _TG_USER_CLIENT_STR = sess_str
+    if not _TG_USER_CLIENT.is_connected():
+        await _TG_USER_CLIENT.connect()
+    if not await _TG_USER_CLIENT.is_user_authorized():
+        raise RuntimeError("USER_TG_SESSION expired or unauthorized")
+    return _TG_USER_CLIENT
+
+
+async def _fetch_miniapp_init_data_async(bot_username: str, short_name: str, web_url: str = "") -> str:
+    from telethon.tl.functions.messages import RequestAppWebViewRequest, RequestWebViewRequest
+    from telethon.tl.types import DataJSON, InputBotAppShortName, InputPeerSelf
+
+    client = await _ensure_tg_user_client()
+    bot_entity = await client.get_input_entity(bot_username)
+
+    res_url = ""
+    if short_name:
+        try:
+            res = await client(
+                RequestAppWebViewRequest(
+                    peer=InputPeerSelf(),
+                    app=InputBotAppShortName(bot_id=bot_entity, short_name=short_name),
+                    platform="android",
+                    write_allowed=True,
+                    start_param="",
+                    theme_params=DataJSON("{}"),
+                )
+            )
+            res_url = getattr(res, "url", "") or ""
+        except Exception as e:
+            logger.debug("RequestAppWebViewRequest (%s/%s) warning: %s", bot_username, short_name, e)
+
+    if not res_url and web_url:
+        res = await client(
+            RequestWebViewRequest(
+                peer=bot_entity,
+                bot=bot_entity,
+                platform="android",
+                from_bot_menu=False,
+                url=web_url,
+                theme_params=DataJSON("{}"),
+            )
+        )
+        res_url = getattr(res, "url", "") or ""
+
+    if not res_url:
+        raise RuntimeError(f"Empty WebView URL from @{bot_username}")
+
+    frag = urlparse(res_url).fragment
+    qs = parse_qs(frag)
+    if qs.get("tgWebAppData") and qs["tgWebAppData"][0]:
+        return qs["tgWebAppData"][0]
+    if "tgWebAppData=" in frag:
+        return unquote(frag.split("tgWebAppData=", 1)[1].split("&")[0])
+    raise RuntimeError(f"tgWebAppData missing in @{bot_username} WebView URL")
+
+
+def _get_miniapp_init_data_sync(
+    bot_username: str = DISKWALA_MINIAPP_BOT,
+    short_name: str = DISKWALA_MINIAPP_SHORT,
+    web_url: str = "https://miniapp.diskwala.net/",
+    force_refresh: bool = False,
+) -> Optional[str]:
+    if not _get_user_tg_session_str():
+        return None
+    cache_key = (bot_username, short_name or web_url)
+    now_m = time.monotonic()
+    if not force_refresh:
+        with _MINIAPP_TOKEN_LOCK:
+            cached = _MINIAPP_TOKEN_CACHE.get(cache_key)
+            if cached and (now_m - cached[1]) < _MINIAPP_TOKEN_TTL:
+                return cached[0]
+    try:
+        lp = _get_tg_user_loop()
+        tok = asyncio.run_coroutine_threadsafe(
+            _fetch_miniapp_init_data_async(bot_username, short_name, web_url), lp
+        ).result(timeout=25)
+        if tok:
+            with _MINIAPP_TOKEN_LOCK:
+                _MINIAPP_TOKEN_CACHE[cache_key] = (tok, time.monotonic())
+            return tok
+    except Exception as e:
+        logger.warning("Mini-App initData fetch failed (@%s): %s", bot_username, e)
+    return None
+
+
+def _invalidate_miniapp_init_data(bot_username: str = DISKWALA_MINIAPP_BOT, short_name: str = DISKWALA_MINIAPP_SHORT) -> None:
+    with _MINIAPP_TOKEN_LOCK:
+        _MINIAPP_TOKEN_CACHE.pop((bot_username, short_name), None)
+
+
+def _decrypt_diskwala_x(enc: dict) -> dict:
+    """DiskWala মিনি-অ্যাপের AES-256-GCM এনক্রিপ্টেড রেসপন্স {_x:true, s:iv, h:tag, p:ct} ডিক্রিপ্ট করে।"""
+    if not isinstance(enc, dict) or not enc.get("_x"):
+        return enc
+    key = bytes.fromhex(DISKWALA_MINIAPP_AES_KEY_HEX)
+    iv = bytes.fromhex(str(enc["s"]))
+    tag = bytes.fromhex(str(enc["h"]))
+    ct = bytes.fromhex(str(enc["p"]))
+    try:
+        from Cryptodome.Cipher import AES  # pycryptodomex
+        cipher = AES.new(key, AES.MODE_GCM, nonce=iv)
+        pt = cipher.decrypt_and_verify(ct, tag)
+    except ImportError:
+        try:
+            from Crypto.Cipher import AES  # pycryptodome
+            cipher = AES.new(key, AES.MODE_GCM, nonce=iv)
+            pt = cipher.decrypt_and_verify(ct, tag)
+        except ImportError:
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            pt = AESGCM(key).decrypt(iv, ct + tag, None)
+    return json.loads(pt.decode("utf-8"))
+
+
+def _resolve_diskwala_via_miniapp(share_url: str) -> Optional[dict]:
+    """Telegram User Session দিয়ে miniapp.diskwala.net API (download1 -> poll status1 -> AES-GCM) থেকে সরাসরি S3/CDN ডাউনলোড URL বের করে।"""
+    if not _get_user_tg_session_str():
+        return None
+    proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+
+    for attempt in range(2):
+        tok = _get_miniapp_init_data_sync(force_refresh=(attempt > 0))
+        if not tok:
+            return None
+        hdrs = {
+            "Authorization": f"Bearer {tok}",
+            "X-Bot-Id": DISKWALA_MINIAPP_BOT_ID,
+            "Origin": "https://miniapp.diskwala.net",
+            "Referer": "https://miniapp.diskwala.net/",
+            "Content-Type": "application/json",
+            "Accept": "*/*",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        }
+        try:
+            r1 = requests.post(
+                f"{DISKWALA_MINIAPP_API_BASE}/download1",
+                headers=hdrs,
+                json={"link": share_url},
+                proxies=proxies,
+                timeout=30,
+            )
+            if r1.status_code in (401, 403, 404) and attempt == 0:
+                _invalidate_miniapp_init_data()
+                continue
+            if r1.status_code != 200:
+                logger.warning("DiskWala miniapp download1 HTTP %d: %s", r1.status_code, (r1.text or "")[:180])
+                return None
+            d1 = r1.json()
+            if isinstance(d1, dict) and d1.get("_x"):
+                d1 = _decrypt_diskwala_x(d1)
+            if not isinstance(d1, dict) or not d1.get("ok"):
+                logger.warning("DiskWala miniapp download1 failed: %s", str(d1)[:180])
+                return None
+
+            status_u = f"{DISKWALA_MINIAPP_API_BASE}/status1?link={quote_plus(share_url)}"
+            deadline = time.monotonic() + 95.0
+            interval = 1.5
+            while time.monotonic() < deadline:
+                rs = requests.get(status_u, headers=hdrs, proxies=proxies, timeout=25)
+                if rs.status_code in (401, 403) and attempt == 0:
+                    _invalidate_miniapp_init_data()
+                    break
+                if rs.status_code != 200:
+                    time.sleep(interval)
+                    continue
+                sd = rs.json()
+                if isinstance(sd, dict) and sd.get("_x"):
+                    sd = _decrypt_diskwala_x(sd)
+                if not isinstance(sd, dict) or not sd.get("ok"):
+                    return None
+                st_str = str(sd.get("status") or "").lower()
+                if st_str == "done":
+                    fobj = sd.get("file") or {}
+                    if isinstance(fobj, dict) and fobj.get("_x"):
+                        fobj = _decrypt_diskwala_x(fobj)
+                    if isinstance(fobj, dict):
+                        durl = _find_media_url_in_json(fobj)
+                        if durl:
+                            logger.info("✅ DiskWala Mini-App ডাইরেক্ট URL সফলভাবে পাওয়া গেছে!")
+                            return {
+                                "url": durl,
+                                "name": str(fobj.get("name") or fobj.get("fileName") or "").strip(),
+                                "size": int(fobj.get("size") or fobj.get("fileSize") or 0),
+                                "thumbnail": fobj.get("thumbnail") or fobj.get("thumb"),
+                            }
+                    return None
+                if st_str == "error":
+                    logger.warning("DiskWala miniapp status1 error: %s", str(sd)[:180])
+                    return None
+                time.sleep(interval)
+                interval = min(3.0, interval * 1.3)
+        except Exception as e:
+            logger.warning("DiskWala miniapp resolve error (try %d): %s", attempt + 1, e)
+            if attempt == 0:
+                _invalidate_miniapp_init_data()
+                continue
+    return None
+
+
+async def _resolve_diskwala_via_tg_relay_async(share_url: str) -> Optional[dict]:
+    """
+    ফলব্যাক ২: USER_TG_SESSION দিয়ে @DiskwaalaDownloaderBot / @flezennbot-এ লিংক পাঠিয়ে
+    সরাসরি টেলিগ্রাম ভিডিও ফাইল অথবা ডাইরেক্ট স্ট্রিম URL সংগ্রহ করে।
+    """
+    client = await _ensure_tg_user_client()
+    relay_bots = [
+        b.strip().lstrip("@")
+        for b in os.environ.get("DISKWALA_RELAY_BOTS", "DiskwaalaDownloaderBot,flezennbot").split(",")
+        if b.strip()
+    ]
+    for bot_u in relay_bots:
+        try:
+            ent = await client.get_input_entity(bot_u)
+            sent = await client.send_message(ent, share_url)
+            sent_id = sent.id
+            deadline = time.monotonic() + 38.0
+            while time.monotonic() < deadline:
+                await asyncio.sleep(2.2)
+                msgs = await client.get_messages(ent, min_id=sent_id, limit=8)
+                for m in reversed(msgs):
+                    if getattr(m, "out", False):
+                        continue
+                    # ১. বট সরাসরি ভিডিও/ডকুমেন্ট পাঠিয়েছে!
+                    has_vid = bool(getattr(m, "video", None))
+                    doc = getattr(m, "document", None)
+                    if not has_vid and doc is not None:
+                        mime = str(getattr(doc, "mime_type", "") or "").lower()
+                        if mime.startswith("video/"):
+                            has_vid = True
+                    if has_vid:
+                        fsize = int(getattr(getattr(m, "file", None), "size", 0) or 0)
+                        fname = str(getattr(getattr(m, "file", None), "name", "") or "").strip()
+                        logger.info("✅ DiskWala TG Relay (@%s) থেকে সরাসরি ভিডিও পাওয়া গেছে (msg_id=%d, size=%d)", bot_u, m.id, fsize)
+                        return {
+                            "tg_relay_msg": {"chat": bot_u, "msg_id": m.id},
+                            "name": fname,
+                            "size": fsize,
+                        }
+
+                    # ২. ইনলাইন বাটন বা টেক্সটে সরাসরি .mp4 / .m3u8 / CDN URL থাকলে বের করা
+                    cand_urls: list[str] = []
+                    txt = getattr(m, "message", "") or ""
+                    cand_urls.extend(re.findall(r"https?://[^\s<>\"']+", txt))
+                    markup = getattr(m, "reply_markup", None)
+                    for row in (getattr(markup, "rows", None) or []):
+                        for btn in (getattr(row, "buttons", None) or []):
+                            bu = getattr(btn, "url", None)
+                            if isinstance(bu, str) and bu.startswith(("http://", "https://")):
+                                cand_urls.append(bu)
+                    for cu in cand_urls:
+                        low_c = cu.lower()
+                        if any(k in low_c for k in (".mp4", ".m3u8", ".mkv", "amazonaws.com", "r2.cloudflarestorage", "wasabisys.com", "backblazeb2.com", "revwala.com", "cdn")):
+                            if "t.me/" not in low_c and "diskwala.com/app/" not in low_c:
+                                logger.info("✅ DiskWala TG Relay (@%s) থেকে ডাইরেক্ট URL পাওয়া গেছে!", bot_u)
+                                return {"url": cu, "name": "", "size": 0}
+        except Exception as e:
+            logger.debug("DiskWala TG relay (@%s) warning: %s", bot_u, e)
+            continue
+    return None
+
+
+def _resolve_diskwala_via_tg_relay(share_url: str) -> Optional[dict]:
+    if not _get_user_tg_session_str():
+        return None
+    try:
+        lp = _get_tg_user_loop()
+        return asyncio.run_coroutine_threadsafe(
+            _resolve_diskwala_via_tg_relay_async(share_url), lp
+        ).result(timeout=85)
+    except Exception as e:
+        logger.warning("DiskWala TG relay failed: %s", e)
+        return None
+
+
+def _try_tg_relay_download(relay_meta: dict, extra_opts: dict) -> bool:
+    """Telethon User Session দিয়ে রিলে বটের পাঠানো ভিডিও সরাসরি লোকাল ডিস্কে হাই-স্পিডে ডাউনলোড করে।"""
+    outtmpl = str(extra_opts.get("outtmpl") or "")
+    if not outtmpl or ".%(ext)s" not in outtmpl or not _get_user_tg_session_str():
+        return False
+    stem_base = outtmpl.replace(".%(ext)s", "")
+    out_mp4 = Path(f"{stem_base}.mp4")
+    hooks = extra_opts.get("progress_hooks") or []
+    start_t = time.time()
+    last_emit = [0.0]
+
+    def _cb(done_b: int, tot_b: int) -> None:
+        now_t = time.time()
+        if done_b < tot_b and (now_t - last_emit[0]) < 0.25:
+            return
+        last_emit[0] = now_t
+        el = max(0.05, now_t - start_t)
+        spd = done_b / el
+        rem = ((tot_b - done_b) / spd) if (tot_b > done_b and spd > 0) else None
+        d = {
+            "status": "downloading",
+            "downloaded_bytes": done_b,
+            "total_bytes": tot_b,
+            "speed": spd,
+            "eta": rem,
+        }
+        for hk in hooks:
+            hk(d)
+
+    async def _dl_async() -> bool:
+        client = await _ensure_tg_user_client()
+        ent = await client.get_input_entity(relay_meta["chat"])
+        msg = await client.get_messages(ent, ids=int(relay_meta["msg_id"]))
+        if not msg or not getattr(msg, "media", None):
+            return False
+        res_p = await client.download_media(msg, file=str(out_mp4), progress_callback=_cb)
+        return bool(res_p and Path(res_p).exists() and Path(res_p).stat().st_size > 0)
+
+    try:
+        lp = _get_tg_user_loop()
+        ok = asyncio.run_coroutine_threadsafe(_dl_async(), lp).result(timeout=1200)
+        if ok:
+            _drop_path_page_cache(out_mp4, sync_first=True)
+        return ok
+    except DownloadCancelledError:
+        out_mp4.unlink(missing_ok=True)
+        raise
+    except Exception as e:
+        logger.warning("TG relay download error: %s", e)
+        out_mp4.unlink(missing_ok=True)
+        return False
+
+
+def _resolve_terabox_via_miniapp(share_url: str) -> Optional[dict]:
+    """USER_TG_SESSION থাকলে apiwala.teradownloader.pro থেকে ফুল-লেংথ HD TeraBox downloadLink + streamUrl বের করে।"""
+    if not _get_user_tg_session_str():
+        return None
+    proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+    for attempt in range(2):
+        tok = _get_miniapp_init_data_sync(force_refresh=(attempt > 0))
+        if not tok:
+            return None
+        hdrs = {
+            "Authorization": f"Bearer {tok}",
+            "X-Bot-Id": DISKWALA_MINIAPP_BOT_ID,
+            "Origin": "https://miniapp.diskwala.net",
+            "Referer": "https://miniapp.diskwala.net/",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        }
+        try:
+            r = requests.post(
+                TERABOX_MINIAPP_API_URL,
+                headers=hdrs,
+                json={"link": share_url, "dir_path": "", "page": 1},
+                proxies=proxies,
+                timeout=25,
+            )
+            if r.status_code in (401, 403) and attempt == 0:
+                _invalidate_miniapp_init_data()
+                continue
+            if r.status_code != 200:
+                return None
+            data = r.json()
+            if not isinstance(data, dict) or not data.get("success") or not data.get("data"):
+                return None
+            items = data["data"] if isinstance(data["data"], list) else [data["data"]]
+            files = [x for x in items if isinstance(x, dict) and not x.get("isDir") and x.get("type") != "folder"]
+            if not files:
+                return None
+            best_item = max(files, key=lambda x: int(x.get("fileSize") or 0))
+            dl_link = str(best_item.get("downloadLink") or "").strip()
+            st_url = str(best_item.get("streamUrl") or "").strip()
+            if not dl_link and not st_url:
+                return None
+            fname = str(best_item.get("fileName") or "TeraBox Video").strip()
+            title = re.sub(r"\.(?:mp4|mkv|webm|mov|avi|m4v|ts)$", "", fname, flags=re.IGNORECASE).strip() or fname
+            fsize = int(best_item.get("fileSize") or 0)
+            dur = best_item.get("duration")
+            dur_s = int(dur) if isinstance(dur, (int, float)) and dur > 0 else None
+            est_h = _guess_height_from_filename(fname, default_h=1080)
+            formats: list[dict] = []
+            if dl_link.startswith("http"):
+                formats.append(
+                    {
+                        "format_id": f"tb-ma-orig-{est_h}p",
+                        "url": dl_link,
+                        "ext": "mp4",
+                        "height": est_h,
+                        "filesize": fsize or None,
+                        "vcodec": "h264",
+                        "acodec": "aac",
+                        "_is_http": True,
+                    }
+                )
+            if st_url.startswith("http"):
+                st_h = min(est_h, 720) if dl_link else est_h
+                formats.append(
+                    {
+                        "format_id": f"tb-ma-hls-{st_h}p",
+                        "url": st_url,
+                        "ext": "mp4",
+                        "height": st_h,
+                        "filesize": int(fsize * 0.6) if (fsize and dl_link) else (fsize or None),
+                        "vcodec": "h264",
+                        "acodec": "aac",
+                        "_is_http": ".m3u8" not in st_url.lower(),
+                        "_is_hls_stream": ".m3u8" in st_url.lower() or "get_m3u8" in st_url.lower(),
+                    }
+                )
+            best_fmt = _pick_best_under_2gb_format(formats, SAFE_SINGLE_VIDEO_BYTES, float(dur_s or 0)) or formats[0]
+            logger.info("✅ TeraBox Mini-App HD এক্সট্র্যাকশন সফল: %s (size=%d, auto=%dp)", title[:40], fsize, best_fmt["height"])
+            return {
+                "title": title,
+                "duration": dur_s,
+                "thumbnail": best_item.get("thumbnail"),
+                "formats": formats,
+                "direct_url": best_fmt["url"],
+                "referer": "https://www.terabox.com/",
+                "is_manifest": False,
+            }
+        except Exception as e:
+            logger.debug("TeraBox miniapp resolver warning: %s", e)
+            return None
+    return None
+
+
+# ---------------------------------------------------------------------------
 # 1024TeraBox (ও সব TeraBox মিরর ডোমেইন) ফুল এক্সট্র্যাক্টর
 # ---------------------------------------------------------------------------
 TERABOX_DOMAINS = {
@@ -2949,6 +3475,11 @@ def _fallback_terabox_extract(url: str) -> Optional[dict]:
             "❌ <b>সঠিক TeraBox শেয়ার লিংক পাওয়া যায়নি!</b>\n\n"
             "💡 অনুগ্রহ করে সম্পূর্ণ শেয়ার লিংক পাঠান, যেমন: <code>https://1024terabox.com/s/1...</code>"
         )
+
+    # ০. USER_TG_SESSION সেট থাকলে আগে Mini-App HD API (apiwala.teradownloader.pro) চেষ্টা (ফুল 1080p ডাইরেক্ট লিংক!)
+    ma_tb = _resolve_terabox_via_miniapp(url)
+    if ma_tb:
+        return ma_tb
     qs_in = parse_qs(urlparse(url).query)
     pwd = (qs_in.get("pwd") or [""])[0].strip()
 
@@ -3519,10 +4050,53 @@ def _fallback_diskwala_extract(url: str) -> Optional[dict]:
         if isinstance(file_info, dict):
             thumb = file_info.get("thumbnail") or file_info.get("thumb") or file_info.get("poster")
 
-        # ৩. সরাসরি ডাউনলোড/স্ট্রিম URL খোঁজা (temp_info -> /file/sign -> /file/s3/presign -> optional API -> HTML)
+        # ৩. সরাসরি ডাউনলোড/স্ট্রিম URL খোঁজা:
+        #    (ক) temp_info -> (খ) USER_TG_SESSION Mini-App API (api2.diskwala.net AES-GCM) -> (গ) পাবলিক resolver
+        #    -> (ঘ) USER_TG_SESSION TG Relay (@DiskwaalaDownloaderBot/@flezennbot) -> (ঙ) নিজস্ব কুকি /file/sign -> HTML
         media_url: Optional[str] = _find_media_url_in_json(raw_meta)
+        tg_relay_msg: Optional[dict] = None
+        canon_dw_url = f"https://www.diskwala.com/app/{item_id}" if kind == "file" else url
 
-        if not media_url and dw_cookies:
+        if not media_url and _get_user_tg_session_str():
+            ma_res = _resolve_diskwala_via_miniapp(canon_dw_url)
+            if ma_res and ma_res.get("url"):
+                media_url = ma_res["url"]
+                if ma_res.get("name"):
+                    raw_name = ma_res["name"]
+                if ma_res.get("size") and not file_size:
+                    file_size = int(ma_res["size"])
+                if ma_res.get("thumbnail") and not thumb:
+                    thumb = ma_res["thumbnail"]
+
+        if not media_url:
+            with contextlib.suppress(Exception):
+                r_dvd = sess.post(
+                    "https://diskwala-videodownloader.com/api/resolve",
+                    json={"url": canon_dw_url},
+                    headers={
+                        "User-Agent": ua,
+                        "Content-Type": "application/json",
+                        "Origin": "https://diskwala-videodownloader.com",
+                        "Referer": "https://diskwala-videodownloader.com/",
+                    },
+                    timeout=15,
+                )
+                if r_dvd.status_code == 200:
+                    media_url = _find_media_url_in_json(r_dvd.json())
+
+        if not media_url and _get_user_tg_session_str():
+            rel_res = _resolve_diskwala_via_tg_relay(canon_dw_url)
+            if rel_res:
+                if rel_res.get("url"):
+                    media_url = rel_res["url"]
+                elif rel_res.get("tg_relay_msg"):
+                    tg_relay_msg = rel_res["tg_relay_msg"]
+                if rel_res.get("name"):
+                    raw_name = rel_res["name"]
+                if rel_res.get("size") and not file_size:
+                    file_size = int(rel_res["size"])
+
+        if not media_url and not tg_relay_msg and dw_cookies:
             for sign_body in ({"id": item_id}, {"fileId": item_id}):
                 try:
                     rs = sess.post(f"{DISKWALA_API_BASE}/file/sign", json=sign_body, headers=hdrs, timeout=12)
@@ -3568,12 +4142,37 @@ def _fallback_diskwala_extract(url: str) -> Optional[dict]:
                     media_url = _find_media_url_in_json(r_ext.json())
 
         # ওয়েবপেজ HTML-এ কোনো এমবেডেড .mp4/.m3u8 আছে কিনা শেষ চেষ্টা
-        if not media_url:
+        if not media_url and not tg_relay_msg:
             with contextlib.suppress(Exception):
                 page_html = _http_get_browser(url, use_cookies=bool(dw_cookies))
                 found_html = _extract_media_urls_from_html(page_html, url)
                 if found_html:
                     media_url = found_html[0]
+
+        if tg_relay_msg:
+            est_h = _guess_height_from_filename(raw_name, default_h=720)
+            rel_u = f"tgrelay://{tg_relay_msg['chat']}/{tg_relay_msg['msg_id']}"
+            formats = [
+                {
+                    "format_id": f"dw-tgrelay-{est_h}p",
+                    "url": rel_u,
+                    "ext": "mp4",
+                    "height": est_h,
+                    "filesize": file_size or None,
+                    "vcodec": "h264",
+                    "acodec": "aac",
+                    "_tg_relay_msg": tg_relay_msg,
+                }
+            ]
+            return {
+                "title": raw_name,
+                "duration": None,
+                "thumbnail": thumb,
+                "formats": formats,
+                "direct_url": rel_u,
+                "referer": "https://www.diskwala.com/",
+                "is_manifest": False,
+            }
 
         if media_url:
             is_man = ".m3u8" in media_url.lower() or ".mpd" in media_url.lower()
@@ -3611,17 +4210,20 @@ def _fallback_diskwala_extract(url: str) -> Optional[dict]:
             meta_lines.append(f"👤 <b>আপলোডার:</b> <code>{html.escape(uploader_name)}</code>")
         meta_block = "\n".join(meta_lines)
 
-        if not dw_cookies or sign_unauthorized:
+        has_user_sess = bool(_get_user_tg_session_str())
+        if not has_user_sess:
             raise DomainNoticeError(
-                "🔒 <b>DiskWala ফাইল শনাক্ত হয়েছে, তবে ডাউনলোড লিংক অ্যাপ/লগইন-লকড!</b>\n\n"
+                "🔓 <b>DiskWala ফাইল পাওয়া গেছে — ডাউনলোড আনলক করতে মাত্র ১ বার Telegram সেশন কানেক্ট করুন!</b>\n\n"
                 f"{meta_block}\n\n"
-                "⚠️ DiskWala-এর ওয়েব API-তে অন্য আপলোডারের ভিডিওর সরাসরি ডাউনলোড লিংক দেওয়া হয় না—সব থার্ড-পার্টি ভিডিও CDN (<code>cdns3in.diskwala.com</code>) শুধু অফিসিয়াল Android/iOS অ্যাপের <b>PairIP + Google Play Integrity (<code>x-dw-sig</code>)</b> সিগনেচারে লক করা।\n\n"
-                "💡 <b>নোট:</b> এটি যদি আপনার নিজের আপলোড করা ফাইল হয়, তবে Chrome DevTools → Network → <code>udapi.diskwala.com</code> থেকে <code>token</code> কুকিজ (শুধু <code>www.diskwala.com</code>-এর <code>_ga</code> নয়) এক্সপোর্ট করে চ্যাটে দিলে ডাউনলোড হবে।"
+                "⚡ <b>৩০ সেকেন্ডে সেটআপ (ওনার কমান্ড):</b>\n"
+                "১. চ্যাটে লিখুন: <code>/tglogin +8801XXXXXXXXX</code> (আপনার টেলিগ্রাম নম্বর)\n"
+                "২. টেলিগ্রামে আসা ৫ ডিজিটের কোড দিন: <code>/tgcode 1 2 3 4 5</code>\n\n"
+                "✅ একবার সেটআপ করলে <b>DiskWala</b> (সব আপলোডারের ভিডিও) এবং <b>1024TeraBox</b> (ফুল 1080p) — দুটোই সরাসরি বট থেকেই হাই-স্পিডে ডাউনলোড হবে!"
             )
         raise DomainNoticeError(
-            "🔒 <b>এই DiskWala ফাইলটি শুধু DiskWala অ্যাপে (PairIP <code>x-dw-sig</code>) লক করা!</b>\n\n"
+            "🔒 <b>DiskWala সার্ভার এই মুহূর্তে এই ফাইলটির ডাউনলোড লিংক দেয়নি!</b>\n\n"
             f"{meta_block}\n\n"
-            "⚠️ আপনার DiskWala সেশন সক্রিয় থাকলেও অন্য আপলোডারের ফাইলের S3 key ও CDN স্ট্রিম ওয়েব API দেয় না — এটি শুধু অফিসিয়াল DiskWala Android/iOS অ্যাপেই চলে।"
+            "⚠️ আপনার Telegram ইউজার সেশন দিয়ে Mini-App ও Relay দুটিই চেষ্টা করা হয়েছে—কিছুক্ষণ পর আবার চেষ্টা করুন অথবা <code>/tglogin</code> দিয়ে সেশন স্ট্যাটাস চেক করুন।"
         )
     finally:
         with contextlib.suppress(Exception):
@@ -4602,6 +5204,10 @@ def _download_from_fallback_info(fb_info: dict, extra_opts: dict) -> dict:
             chosen_fmt = _pick_best_under_2gb_format(formats, SAFE_SINGLE_VIDEO_BYTES, float(fb_info.get("duration") or 0))
         if chosen_fmt and chosen_fmt.get("url"):
             target_url = chosen_fmt["url"]
+
+    if isinstance(chosen_fmt, dict) and chosen_fmt.get("_tg_relay_msg"):
+        if _try_tg_relay_download(chosen_fmt["_tg_relay_msg"], eff_opts):
+            return fb_info
 
     inline_m3u8 = chosen_fmt.get("_inline_m3u8") if isinstance(chosen_fmt, dict) else None
     remux_ts = bool(chosen_fmt.get("_remux_ts_to_mp4")) if isinstance(chosen_fmt, dict) else False
@@ -8471,6 +9077,202 @@ async def proxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+def _is_owner_user(user) -> bool:
+    return bool(user and (not OWNER_ID or str(user.id) == str(OWNER_ID)))
+
+
+async def _verify_and_report_user_session(status_msg, synced: bool) -> None:
+    loop = asyncio.get_running_loop()
+    tok = await loop.run_in_executor(None, _get_miniapp_init_data_sync, DISKWALA_MINIAPP_BOT, DISKWALA_MINIAPP_SHORT, "https://miniapp.diskwala.net/", True)
+    cloud_note = "☁️ Render Pro-তেও স্থায়ীভাবে সেভ হয়েছে (রিস্টার্ট/ডিপ্লয়েও থাকবে)।" if synced else "💡 লোকাল রানটাইমে সেভ হয়েছে।"
+    if tok:
+        await _safe_status_edit(
+            status_msg,
+            "✅ <b>Telegram User Session সফলভাবে কানেক্ট ও ভেরিফাই হয়েছে!</b>\n"
+            f"{cloud_note}\n"
+            f"🔓 <b>Mini-App Auth:</b> ✅ সক্রিয় (<code>@{html.escape(DISKWALA_MINIAPP_BOT)}</code>)\n\n"
+            "🚀 এখন যেকোনো <b>DiskWala</b> (<code>www.diskwala.com/app/...</code>) এবং <b>1024TeraBox</b> লিংক সরাসরি বটে পাঠান — ফুল HD স্পিডে ডাউনলোড হবে!",
+            parse_mode="HTML",
+        )
+    else:
+        await _safe_status_edit(
+            status_msg,
+            "✅ <b>Telegram User Session সেভ হয়েছে!</b>\n"
+            f"{cloud_note}\n"
+            "⚠️ Mini-App প্রি-চেক সতর্কতা — তবে Relay ও সেশন সক্রিয় আছে। এখন সরাসরি DiskWala লিংক পাঠিয়ে টেস্ট করুন।",
+            parse_mode="HTML",
+        )
+
+
+async def tglogin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not _is_owner_user(user):
+        await update.message.reply_text("এই কমান্ডটি কেবল বট ওনারের জন্য নির্ধারিত।")
+        return
+    if not TELETHON_AVAILABLE or not TELEGRAM_API_ID or not TELEGRAM_API_HASH:
+        await update.message.reply_text("❌ সার্ভারে Telethon বা TELEGRAM_API_ID/API_HASH সেট করা নেই।")
+        return
+
+    args = context.args or []
+    if not args:
+        cur_s = _get_user_tg_session_str()
+        st_line = "✅ <b>সক্রিয়</b> (DiskWala Mini-App + TeraBox HD আনলকড)" if cur_s else "❌ <b>সেট করা নেই</b>"
+        await update.message.reply_html(
+            f"🔐 <b>Telegram User Session স্ট্যাটাস:</b> {st_line}\n\n"
+            "⚡ <b>DiskWala ও 1024TeraBox ফুল ডাউনলোড আনলক করতে (১ বার সেটআপ):</b>\n"
+            "১. লিখুন: <code>/tglogin +8801XXXXXXXXX</code> (দেশ কোডসহ টেলিগ্রাম নম্বর)\n"
+            "২. টেলিগ্রামে আসা ৫ ডিজিটের কোড স্পেস দিয়ে লিখুন: <code>/tgcode 1 2 3 4 5</code>\n"
+            "৩. 2FA পাসওয়ার্ড থাকলে লিখুন: <code>/tg2fa আপনার_পাসওয়ার্ড</code>\n\n"
+            "<i>অথবা আগে থেকে Telethon StringSession থাকলে সরাসরি দিন:</i> <code>/tgsession সেশন_স্ট্রিং</code>\n"
+            "<i>সেশন মুছতে:</i> <code>/tglogout</code>"
+        )
+        return
+
+    phone = "".join(args).strip()
+    chat_id = update.effective_chat.id
+    with contextlib.suppress(TelegramError):
+        await update.message.delete()
+
+    status_msg = await context.bot.send_message(chat_id, "📲 টেলিগ্রাম লগইন কোড পাঠানো হচ্ছে... ⏳")
+    uid = int(user.id)
+
+    async def _start_login_async():
+        # আগের পেন্ডিং ক্লায়েন্ট থাকলে বন্ধ করা
+        old = _PENDING_TGLOGIN.pop(uid, None)
+        if old and old.get("client"):
+            with contextlib.suppress(Exception):
+                await old["client"].disconnect()
+        cl = TelegramClient(StringSession(), int(TELEGRAM_API_ID), TELEGRAM_API_HASH, timeout=20)
+        await cl.connect()
+        sent = await cl.send_code_request(phone)
+        _PENDING_TGLOGIN[uid] = {"client": cl, "phone": phone, "hash": sent.phone_code_hash, "ts": time.time()}
+
+    try:
+        lp = _get_tg_user_loop()
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_start_login_async(), lp))
+        await _safe_status_edit(
+            status_msg,
+            "📩 <b>আপনার টেলিগ্রাম অ্যাকাউন্টে ৫ ডিজিটের লগইন কোড পাঠানো হয়েছে!</b>\n\n"
+            "⚠️ <b>গুরুত্বপূর্ণ:</b> টেলিগ্রাম কোড যেন এক্সপায়ার না করে, তাই <b>মাঝখানে স্পেস দিয়ে</b> লিখুন:\n"
+            "👉 <code>/tgcode 1 2 3 4 5</code>\n"
+            "<i>(নিরাপত্তার জন্য আপনার মেসেজ সাথে সাথে ডিলিট করে দেওয়া হবে)</i>",
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await _safe_status_edit(status_msg, f"❌ কোড পাঠাতে সমস্যা হয়েছে:\n<code>{html.escape(str(e)[:260])}</code>", parse_mode="HTML")
+
+
+async def tgcode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not _is_owner_user(user):
+        return
+    chat_id = update.effective_chat.id
+    uid = int(user.id)
+    raw_code = "".join(re.findall(r"\d+", " ".join(context.args or [])))
+    with contextlib.suppress(TelegramError):
+        await update.message.delete()
+
+    pend = _PENDING_TGLOGIN.get(uid)
+    if not pend or not pend.get("client"):
+        await context.bot.send_message(chat_id, "⚠️ আগে <code>/tglogin +8801XXXXXXXXX</code> দিয়ে কোড নিন।", parse_mode="HTML")
+        return
+    if not raw_code:
+        await context.bot.send_message(chat_id, "⚠️ সঠিক কোড দিন, যেমন: <code>/tgcode 1 2 3 4 5</code>", parse_mode="HTML")
+        return
+
+    status_msg = await context.bot.send_message(chat_id, "🔐 কোড যাচাই করা হচ্ছে... ⏳")
+
+    async def _finish_code_async() -> tuple[str, str]:
+        from telethon.errors import SessionPasswordNeededError
+        cl = pend["client"]
+        try:
+            await cl.sign_in(phone=pend["phone"], code=raw_code, phone_code_hash=pend["hash"])
+            s_str = cl.session.save()
+            await cl.disconnect()
+            _PENDING_TGLOGIN.pop(uid, None)
+            return "ok", s_str
+        except SessionPasswordNeededError:
+            return "2fa", ""
+
+    try:
+        lp = _get_tg_user_loop()
+        state, s_str = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_finish_code_async(), lp))
+        if state == "2fa":
+            await _safe_status_edit(
+                status_msg,
+                "🔑 <b>আপনার অ্যাকাউন্টে 2FA (Two-Step Verification) পাসওয়ার্ড চালু আছে!</b>\n\n"
+                "👉 এখন লিখুন: <code>/tg2fa আপনার_পাসওয়ার্ড</code>\n"
+                "<i>(নিরাপত্তার জন্য মেসেজ সাথে সাথে ডিলিট হয়ে যাবে)</i>",
+                parse_mode="HTML",
+            )
+            return
+        synced = await asyncio.get_running_loop().run_in_executor(None, _save_user_tg_session_str, s_str)
+        await _verify_and_report_user_session(status_msg, synced)
+    except Exception as e:
+        await _safe_status_edit(status_msg, f"❌ কোড ভেরিফাই ব্যর্থ:\n<code>{html.escape(str(e)[:260])}</code>", parse_mode="HTML")
+
+
+async def tg2fa_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not _is_owner_user(user):
+        return
+    chat_id = update.effective_chat.id
+    uid = int(user.id)
+    pwd = " ".join(context.args or []).strip()
+    with contextlib.suppress(TelegramError):
+        await update.message.delete()
+
+    pend = _PENDING_TGLOGIN.get(uid)
+    if not pend or not pend.get("client"):
+        await context.bot.send_message(chat_id, "⚠️ কোনো পেন্ডিং লগইন নেই। আগে <code>/tglogin +880...</code> দিন।", parse_mode="HTML")
+        return
+    if not pwd:
+        await context.bot.send_message(chat_id, "⚠️ পাসওয়ার্ড দিন: <code>/tg2fa আপনার_পাসওয়ার্ড</code>", parse_mode="HTML")
+        return
+
+    status_msg = await context.bot.send_message(chat_id, "🔐 2FA পাসওয়ার্ড যাচাই করা হচ্ছে... ⏳")
+
+    async def _finish_2fa_async() -> str:
+        cl = pend["client"]
+        await cl.sign_in(password=pwd)
+        s_str = cl.session.save()
+        await cl.disconnect()
+        _PENDING_TGLOGIN.pop(uid, None)
+        return s_str
+
+    try:
+        lp = _get_tg_user_loop()
+        s_str = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_finish_2fa_async(), lp))
+        synced = await asyncio.get_running_loop().run_in_executor(None, _save_user_tg_session_str, s_str)
+        await _verify_and_report_user_session(status_msg, synced)
+    except Exception as e:
+        await _safe_status_edit(status_msg, f"❌ 2FA লগইন ব্যর্থ:\n<code>{html.escape(str(e)[:260])}</code>", parse_mode="HTML")
+
+
+async def tgsession_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not _is_owner_user(user):
+        return
+    chat_id = update.effective_chat.id
+    s_str = "".join(context.args or []).strip()
+    with contextlib.suppress(TelegramError):
+        await update.message.delete()
+    if len(s_str) < 40:
+        await context.bot.send_message(chat_id, "⚠️ সঠিক Telethon StringSession দিন: <code>/tgsession 1BVts...</code>", parse_mode="HTML")
+        return
+    status_msg = await context.bot.send_message(chat_id, "🔐 StringSession সেভ ও যাচাই করা হচ্ছে... ⏳")
+    synced = await asyncio.get_running_loop().run_in_executor(None, _save_user_tg_session_str, s_str)
+    await _verify_and_report_user_session(status_msg, synced)
+
+
+async def tglogout_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not _is_owner_user(user):
+        return
+    await asyncio.get_running_loop().run_in_executor(None, _save_user_tg_session_str, "")
+    await update.message.reply_html("✅ Telegram User Session স্থায়ীভাবে মুছে ফেলা হয়েছে।")
+
+
 def _load_persisted_queue_items() -> list[dict]:
     raw = ""
     if QUEUE_STATE_FILE.exists():
@@ -8960,6 +9762,11 @@ def main() -> None:
         app.add_handler(CommandHandler("cancelall", cancelall_cmd))
         app.add_handler(CommandHandler("cookies", cookies_cmd))
         app.add_handler(CommandHandler("proxy", proxy_cmd))
+        app.add_handler(CommandHandler("tglogin", tglogin_cmd))
+        app.add_handler(CommandHandler("tgcode", tgcode_cmd))
+        app.add_handler(CommandHandler("tg2fa", tg2fa_cmd))
+        app.add_handler(CommandHandler("tgsession", tgsession_cmd))
+        app.add_handler(CommandHandler("tglogout", tglogout_cmd))
         app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
         app.add_handler(CallbackQueryHandler(button_handler))
