@@ -3021,12 +3021,198 @@ def _decrypt_diskwala_x(enc: dict) -> dict:
     return json.loads(pt.decode("utf-8"))
 
 
-def _resolve_diskwala_via_miniapp(share_url: str) -> Optional[dict]:
-    """Telegram User Session দিয়ে miniapp.diskwala.net API (download1 -> poll status1 -> AES-GCM) থেকে সরাসরি S3/CDN ডাউনলোড URL বের করে।"""
+def _resolve_diskwala_via_diskwaala_com(share_url: str) -> Optional[dict]:
+    """
+    miniapp.diskwaala.com (@DiskwaalaDownloaderBot) ব্যাকএন্ড:
+    X-Telegram-Init-Data দিয়ে POST /api/download -> poll GET /api/status।
+    subscription_required এলে স্বয়ংক্রিয়ভাবে চ্যানেলে জয়েন করে পুনরায় চেষ্টা করে।
+    """
     if not _get_user_tg_session_str():
         return None
     proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
 
+    for attempt in range(2):
+        tok = _get_miniapp_init_data_sync(
+            bot_username="DiskwaalaDownloaderBot",
+            short_name="",
+            web_url="https://miniapp.diskwaala.com/",
+            force_refresh=(attempt > 0),
+        )
+        if not tok:
+            return None
+        hdrs = {
+            "X-Telegram-Init-Data": tok,
+            "Origin": "https://miniapp.diskwaala.com",
+            "Referer": "https://miniapp.diskwaala.com/",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        }
+        try:
+            r1 = requests.post(
+                "https://miniapp.diskwaala.com/api/download",
+                headers=hdrs,
+                json={"url": share_url, "retry": True, "confirm_delivery": True},
+                proxies=proxies,
+                timeout=25,
+            )
+            if r1.status_code == 403 and attempt == 0:
+                body403 = {}
+                with contextlib.suppress(Exception):
+                    body403 = r1.json() or {}
+                if body403.get("status") == "subscription_required":
+                    ch_url = str(body403.get("channel_url") or "")
+                    ch_name = ch_url.rstrip("/").rsplit("/", 1)[-1].lstrip("@") or "uwsbots"
+                    async def _join_ch(cname: str) -> None:
+                        from telethon.tl.functions.channels import JoinChannelRequest
+                        cl = await _ensure_tg_user_client()
+                        ch_ent = await cl.get_input_entity(cname)
+                        await cl(JoinChannelRequest(ch_ent))
+                    with contextlib.suppress(Exception):
+                        asyncio.run_coroutine_threadsafe(_join_ch(ch_name), _get_tg_user_loop()).result(timeout=15)
+                        logger.info("✅ Diskwaala রিকোয়ার্ড চ্যানেলে (@%s) অটো-জয়েন সম্পন্ন!", ch_name)
+                    continue
+            if r1.status_code == 401 and attempt == 0:
+                _invalidate_miniapp_init_data("DiskwaalaDownloaderBot", "https://miniapp.diskwaala.com/")
+                continue
+            if r1.status_code != 200:
+                logger.warning("miniapp.diskwaala.com /api/download HTTP %d: %s", r1.status_code, (r1.text or "")[:180])
+                return None
+
+            resp = r1.json() if r1.text else {}
+            deadline = time.monotonic() + 75.0
+            while time.monotonic() < deadline:
+                if not isinstance(resp, dict):
+                    return None
+                st_str = str(resp.get("status") or "").lower()
+                if st_str == "completed" and isinstance(resp.get("data"), dict):
+                    d = resp["data"]
+                    if d.get("delivery") == "telegram":
+                        # @DiskwaalaDownloaderBot চ্যাটে পাঠানো ভিডিওটি সরাসরি ধরা!
+                        async def _grab_latest_vid() -> Optional[dict]:
+                            cl = await _ensure_tg_user_client()
+                            ent = await cl.get_input_entity("DiskwaalaDownloaderBot")
+                            for _ in range(8):
+                                msgs = await cl.get_messages(ent, limit=5)
+                                for m in msgs:
+                                    if getattr(m, "out", False):
+                                        continue
+                                    doc = getattr(m, "document", None)
+                                    is_v = bool(getattr(m, "video", None)) or (doc is not None and str(getattr(doc, "mime_type", "") or "").lower().startswith("video/"))
+                                    if is_v:
+                                        return {
+                                            "tg_relay_msg": {"chat": "DiskwaalaDownloaderBot", "msg_id": m.id},
+                                            "name": str(getattr(getattr(m, "file", None), "name", "") or d.get("name") or "").strip(),
+                                            "size": int(getattr(getattr(m, "file", None), "size", 0) or d.get("size") or 0),
+                                        }
+                                await asyncio.sleep(2.0)
+                            return None
+                        got_v = asyncio.run_coroutine_threadsafe(_grab_latest_vid(), _get_tg_user_loop()).result(timeout=25)
+                        if got_v:
+                            return got_v
+                        return None
+                    durl = _find_media_url_in_json(d)
+                    if durl:
+                        logger.info("✅ miniapp.diskwaala.com ডাইরেক্ট স্ট্রিম URL সফলভাবে পাওয়া গেছে!")
+                        return {
+                            "url": durl,
+                            "name": str(d.get("name") or d.get("title") or "").strip(),
+                            "size": int(d.get("size") or 0),
+                            "thumbnail": d.get("thumb") or d.get("thumbnail"),
+                        }
+                    return None
+                if st_str in ("failed", "expired", "error"):
+                    logger.warning("miniapp.diskwaala.com status=%s: %s", st_str, str(resp)[:180])
+                    return None
+                time.sleep(2.5)
+                rs = requests.get(
+                    f"https://miniapp.diskwaala.com/api/status?url={quote_plus(share_url)}",
+                    headers=hdrs,
+                    proxies=proxies,
+                    timeout=20,
+                )
+                if rs.status_code == 200 and rs.text:
+                    resp = rs.json()
+            logger.warning("miniapp.diskwaala.com poll timeout (75s) for %s", share_url)
+            return None
+        except Exception as e:
+            logger.warning("miniapp.diskwaala.com error (try %d): %s", attempt + 1, e)
+            if attempt == 0:
+                continue
+    return None
+
+
+def _resolve_diskwala_via_miniapp(share_url: str) -> Optional[dict]:
+    """
+    Telegram User Session দিয়ে সব লাইভ DiskWala Mini-App ব্যাকএন্ড চেইন করে:
+    ১) api2.diskwala.net/api/diskwala/direct1 (@flezennbot/app, X-Bot-Id: flezen — ইনস্ট্যান্ট ডাইরেক্ট URL)
+    ২) miniapp.diskwaala.com/api/download + /api/status (@DiskwaalaDownloaderBot)
+    ৩) api2.diskwala.net/api/diskwala/download1 + /status1 (@sky577bot/open — AES-256-GCM)
+    """
+    if not _get_user_tg_session_str():
+        return None
+    proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+
+    # ১. নতুন @flezennbot/app -> POST api2.diskwala.net/api/diskwala/direct1
+    for attempt in range(2):
+        tok_fz = _get_miniapp_init_data_sync(
+            bot_username="flezennbot",
+            short_name="app",
+            web_url="https://flezen-downloader.pages.dev/",
+            force_refresh=(attempt > 0),
+        )
+        if not tok_fz:
+            break
+        hdrs_fz = {
+            "Authorization": f"Bearer {tok_fz}",
+            "X-Bot-Id": "flezen",
+            "Origin": "https://flezen-downloader.pages.dev",
+            "Referer": "https://flezen-downloader.pages.dev/",
+            "Content-Type": "application/json",
+            "Accept": "*/*",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        }
+        try:
+            rd = requests.post(
+                f"{DISKWALA_MINIAPP_API_BASE}/direct1",
+                headers=hdrs_fz,
+                json={"link": share_url},
+                proxies=proxies,
+                timeout=35,
+            )
+            if rd.status_code in (401, 403) and attempt == 0:
+                _invalidate_miniapp_init_data("flezennbot", "app")
+                continue
+            if rd.status_code == 200 and rd.text:
+                dj = rd.json()
+                if isinstance(dj, dict) and dj.get("_x"):
+                    dj = _decrypt_diskwala_x(dj)
+                if isinstance(dj, dict) and dj.get("ok"):
+                    fobj = dj.get("file") if isinstance(dj.get("file"), dict) else dj
+                    if isinstance(fobj, dict) and fobj.get("_x"):
+                        fobj = _decrypt_diskwala_x(fobj)
+                    durl = _find_media_url_in_json(fobj)
+                    if durl:
+                        logger.info("✅ DiskWala direct1 (@flezennbot) ডাইরেক্ট URL সফলভাবে পাওয়া গেছে!")
+                        return {
+                            "url": durl,
+                            "name": str((fobj or {}).get("name") or (fobj or {}).get("fileName") or "").strip(),
+                            "size": int((fobj or {}).get("size") or (fobj or {}).get("fileSize") or 0),
+                            "thumbnail": (fobj or {}).get("thumbnail") or (fobj or {}).get("thumb"),
+                        }
+            else:
+                logger.warning("DiskWala direct1 HTTP %d: %s", rd.status_code, (rd.text or "")[:180])
+                break
+        except Exception as e:
+            logger.warning("DiskWala direct1 error (try %d): %s", attempt + 1, e)
+            break
+
+    # ২. miniapp.diskwaala.com (@DiskwaalaDownloaderBot)
+    dw2_res = _resolve_diskwala_via_diskwaala_com(share_url)
+    if dw2_res:
+        return dw2_res
+
+    # ৩. লিগ্যাসি api2.diskwala.net/api/diskwala/download1 (@sky577bot/open)
     for attempt in range(2):
         tok = _get_miniapp_init_data_sync(force_refresh=(attempt > 0))
         if not tok:
@@ -3048,7 +3234,7 @@ def _resolve_diskwala_via_miniapp(share_url: str) -> Optional[dict]:
                 proxies=proxies,
                 timeout=30,
             )
-            if r1.status_code in (401, 403, 404) and attempt == 0:
+            if r1.status_code in (401, 403) and attempt == 0:
                 _invalidate_miniapp_init_data()
                 continue
             if r1.status_code != 200:
@@ -4059,8 +4245,11 @@ def _fallback_diskwala_extract(url: str) -> Optional[dict]:
 
         if not media_url and _get_user_tg_session_str():
             ma_res = _resolve_diskwala_via_miniapp(canon_dw_url)
-            if ma_res and ma_res.get("url"):
-                media_url = ma_res["url"]
+            if ma_res:
+                if ma_res.get("url"):
+                    media_url = ma_res["url"]
+                elif ma_res.get("tg_relay_msg"):
+                    tg_relay_msg = ma_res["tg_relay_msg"]
                 if ma_res.get("name"):
                     raw_name = ma_res["name"]
                 if ma_res.get("size") and not file_size:
@@ -4068,7 +4257,7 @@ def _fallback_diskwala_extract(url: str) -> Optional[dict]:
                 if ma_res.get("thumbnail") and not thumb:
                     thumb = ma_res["thumbnail"]
 
-        if not media_url:
+        if not media_url and not tg_relay_msg:
             with contextlib.suppress(Exception):
                 r_dvd = sess.post(
                     "https://diskwala-videodownloader.com/api/resolve",
@@ -4084,7 +4273,7 @@ def _fallback_diskwala_extract(url: str) -> Optional[dict]:
                 if r_dvd.status_code == 200:
                     media_url = _find_media_url_in_json(r_dvd.json())
 
-        if not media_url and _get_user_tg_session_str():
+        if not media_url and not tg_relay_msg and _get_user_tg_session_str():
             rel_res = _resolve_diskwala_via_tg_relay(canon_dw_url)
             if rel_res:
                 if rel_res.get("url"):
