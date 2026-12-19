@@ -6147,6 +6147,29 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     chat_id = update.effective_chat.id
     input_msg_id: Optional[int] = update.message.message_id
 
+    # মনোস্পেস/কোড ফরম্যাটে কপি-পেস্ট করা বা সামনে স্পেস থাকা স্ল্যাশ কমান্ডগুলোও যেন কাজ করে!
+    stripped_cmd = msg_text.strip()
+    if stripped_cmd.startswith("/"):
+        cmd_parts = stripped_cmd.split()
+        cmd_key = cmd_parts[0].split("@", 1)[0].lower()
+        cmd_map = {
+            "/tglogin": tglogin_cmd,
+            "/tgcode": tgcode_cmd,
+            "/tg2fa": tg2fa_cmd,
+            "/tgsession": tgsession_cmd,
+            "/tglogout": tglogout_cmd,
+            "/cookies": cookies_cmd,
+            "/proxy": proxy_cmd,
+            "/resume": resume_cmd,
+            "/cancelall": cancelall_cmd,
+            "/help": help_cmd,
+            "/start": start_cmd,
+        }
+        if cmd_key in cmd_map:
+            context.args = cmd_parts[1:]
+            await cmd_map[cmd_key](update, context)
+            return
+
     # ওনার সরাসরি চ্যাটে Netscape কুকিজ টেক্সট পেস্ট করলে কুকিজ সেভ করে ইউজারের কুকি টেক্সট মেসেজটি সাথে সাথে ডিলিট করে দেওয়া!
     if user and (not OWNER_ID or str(user.id) == str(OWNER_ID)) and _is_netscape_cookie_text(msg_text):
         cookie_status = None
