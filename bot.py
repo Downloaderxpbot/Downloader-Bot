@@ -6833,7 +6833,11 @@ class _StreamingMultipartBody:
 
 
 class LearnixAPIError(RuntimeError):
-    """Learnix সার্ভার থেকে নন-রিট্রাইয়েবল (4xx) ভ্যালিডেশন বা অথেনটিকেশন এরর এলে তাৎক্ষণিক জানানোর এক্সেপশন।"""
+    """Learnix সার্ভার থেকে নন-রিট্রাইয়েবল (4xx / File too large) ভ্যালিডেশন বা অথেনটিকেশন এরর এলে তাৎক্ষণিক জানানোর এক্সেপশন।"""
+
+
+class LearnixFileTooLargeError(LearnixAPIError):
+    """Learnix সার্ভার ফাইল সাইজ লিমিটের কারণে রিজেক্ট করলে (HTTP 413 বা 500 File too large) এই এক্সেপশন ওঠে।"""
 
 
 def _upload_to_learnix_sync(
@@ -6902,9 +6906,13 @@ def _upload_to_learnix_sync(
         if tracker is not None:
             tracker.report(done_b, tot_b)
 
+    file_size_bytes = send_video_path.stat().st_size if send_video_path.exists() else 0
+    # বড় ফাইলে (>500 MB) 502/504 হলে 3 বার রি-আপলোড করলে 10+ মিনিট নষ্ট হয়, তাই max 2 বার চেষ্টা
+    max_attempts = 2 if file_size_bytes > 500 * 1024 * 1024 else 3
+
     last_exc: Optional[Exception] = None
     try:
-        for attempt in range(1, 4):
+        for attempt in range(1, max_attempts + 1):
             if cancel_check and cancel_check():
                 raise DownloadCancelledError("API Course আপলোড বাতিল করা হয়েছে")
             body = _StreamingMultipartBody(
@@ -6912,7 +6920,7 @@ def _upload_to_learnix_sync(
                 files=file_tuples,
                 on_progress=_prog_cb,
                 cancel_check=cancel_check,
-                on_eof=on_stream_finished if attempt == 1 else None,
+                on_eof=on_stream_finished,
             )
             hdrs = {
                 "X-Learnix-Upload-Secret": secret_val,
@@ -6926,7 +6934,7 @@ def _upload_to_learnix_sync(
                     target_endpoint,
                     data=body,
                     headers=hdrs,
-                    timeout=(30, 1800),
+                    timeout=(30, 600),
                 )
             except DownloadCancelledError:
                 raise
@@ -6934,9 +6942,9 @@ def _upload_to_learnix_sync(
                 last_exc = net_err
                 if cancel_check and cancel_check():
                     raise DownloadCancelledError("API Course আপলোড বাতিল করা হয়েছে")
-                if attempt < 3:
+                if attempt < max_attempts:
                     wait_s = 2 ** attempt
-                    logger.warning("Learnix upload network retry %d/3 in %ds: %s", attempt, wait_s, net_err)
+                    logger.warning("Learnix upload network retry %d/%d in %ds: %s", attempt, max_attempts, wait_s, net_err)
                     time.sleep(wait_s)
                     continue
                 raise
@@ -6956,9 +6964,25 @@ def _upload_to_learnix_sync(
                 if isinstance(j_err, dict):
                     err_detail = str(j_err.get("error") or j_err.get("message") or err_detail)
 
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+            low_err = err_detail.lower()
+            is_too_large = (
+                resp.status_code == 413
+                or "too large" in low_err
+                or "file size" in low_err
+                or "payload" in low_err
+                or "maxfilesize" in low_err
+                or "exceed" in low_err
+            )
+            if is_too_large:
+                raise LearnixFileTooLargeError(f"Learnix API HTTP {resp.status_code}: {err_detail}")
+
+            # 502/504 (>1.5GB) হলে Learnix সার্ভার প্রসেস টাইমআউট/OOM খেয়েছে; একই ফাইল বারবার পাঠালে শুধু সময় নষ্ট হয়
+            if resp.status_code in (502, 504) and file_size_bytes > 1500 * 1024 * 1024:
+                raise LearnixFileTooLargeError(f"Learnix API HTTP {resp.status_code} (বড় ফাইল প্রসেসিং টাইমআউট/মেমোরি লিমিট)")
+
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts:
                 wait_s = 3 * attempt
-                logger.warning("Learnix HTTP %d retry %d/3 in %ds: %s", resp.status_code, attempt, wait_s, err_detail[:180])
+                logger.warning("Learnix HTTP %d retry %d/%d in %ds: %s", resp.status_code, attempt, max_attempts, wait_s, err_detail[:180])
                 time.sleep(wait_s)
                 continue
 
@@ -7025,6 +7049,8 @@ async def _deliver_to_learnix(
         cancel_check=cancel_check,
     )
 
+    file_sz_label = _format_size(filepath.stat().st_size) if filepath.exists() else ""
+
     def _notify_server_saving() -> None:
         ul_tracker.close()
         if cancel_check and cancel_check():
@@ -7033,13 +7059,14 @@ async def _deliver_to_learnix(
         async def _edit_saving() -> None:
             if _chat_flood_remaining(chat_id) > 0:
                 return
+            sz_note = f" ({html.escape(file_sz_label)})" if file_sz_label else ""
             with contextlib.suppress(TelegramError):
                 await context.bot.edit_message_text(
                     chat_id=chat_id,
                     message_id=status_message_id,
                     text=(
-                        f"⚙️ <b>{html.escape(tag)}ফাইল পাঠানো ১০০% সম্পন্ন!</b>\n"
-                        f"☁️ Learnix সার্ভারে ভিডিও প্রসেস ও ডাটাবেসে সেভ হচ্ছে, অনুগ্রহ করে অপেক্ষা করুন... ⏳\n"
+                        f"⚙️ <b>{html.escape(tag)}ফাইল পাঠানো ১০০% সম্পন্ন{sz_note}!</b>\n"
+                        f"☁️ Learnix সার্ভার এখন ভিডিওটি নিজেদের স্টোরেজে সেভ করছে, অনুগ্রহ করে অপেক্ষা করুন... ⏳\n"
                         f"🎬 <i>{html.escape(final_title[:100])}</i>"
                     ),
                     parse_mode="HTML",
@@ -9510,16 +9537,72 @@ async def process_download(
                         )
                 asyncio.create_task(_fire_lx_upload_start())
 
-            await _deliver_to_learnix(
-                context,
-                chat_id,
-                status_message_id,
-                filepath,
-                lx_thumb_path,
-                title,
-                lx_info_hint,
-                job=job,
-            )
+            try:
+                await _deliver_to_learnix(
+                    context,
+                    chat_id,
+                    status_message_id,
+                    filepath,
+                    lx_thumb_path,
+                    title,
+                    lx_info_hint,
+                    job=job,
+                )
+            except LearnixFileTooLargeError as too_big_err:
+                orig_sz = filepath.stat().st_size if filepath.exists() else 0
+                logger.warning("Learnix %s (%s) — 720p ফলব্যাক চেষ্টা করা হচ্ছে...", too_big_err, _format_size(orig_sz))
+                filepath.unlink(missing_ok=True)
+                if orig_sz <= 600 * 1024 * 1024:
+                    raise
+                if _chat_flood_remaining(chat_id) <= 0:
+                    with contextlib.suppress(TelegramError):
+                        await context.bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=status_message_id,
+                            text=(
+                                f"⚠️ {tag}1080p ফাইলটি ({_format_size(orig_sz)}) Learnix সার্ভারের সাইজ লিমিট পার করেছে।\n"
+                                f"🔄 অটোমেটিক <b>≤720p</b> কোয়ালিটিতে রি-ডাউনলোড করে আপলোড করা হচ্ছে..."
+                            ),
+                            parse_mode="HTML",
+                            reply_markup=cancel_markup,
+                        )
+                fb_opts = {"outtmpl": str(DOWNLOAD_DIR / f"{file_id}.%(ext)s"), **_format_opts_for("video", "720")}
+                fb_tracker = ProgressTracker(
+                    loop,
+                    context.bot,
+                    chat_id,
+                    status_message_id,
+                    f"⬇️ {tag}API Course রি-ডাউনলোড (≤720p)",
+                    reply_markup=cancel_markup,
+                    cancel_check=cancel_check,
+                )
+                fb_opts["progress_hooks"] = [_make_ytdlp_progress_hook(fb_tracker, cancel_check=cancel_check)]
+                try:
+                    await loop.run_in_executor(None, _download_sync, url, fb_opts)
+                finally:
+                    fb_tracker.close()
+
+                fb_matches = [
+                    f
+                    for f in DOWNLOAD_DIR.glob(f"{file_id}.*")
+                    if f.suffix.lower() not in (".part", ".ytdl", ".temp", ".json", ".tmp", ".jpg", ".bin")
+                    and not f.name.endswith(".ulckpt.json")
+                    and not f.name.startswith(f"{file_id}_lxthumb")
+                    and ".frag" not in f.name
+                ]
+                if not fb_matches:
+                    raise LearnixAPIError(f"{too_big_err} (720p রি-ডাউনলোডেও ফাইল পাওয়া যায়নি)")
+                fb_path = sorted(fb_matches, key=lambda p: p.stat().st_size, reverse=True)[0]
+                await _deliver_to_learnix(
+                    context,
+                    chat_id,
+                    status_message_id,
+                    fb_path,
+                    lx_thumb_path,
+                    title,
+                    lx_info_hint,
+                    job=job,
+                )
             cleanup_all_on_exit = True
             return
 
