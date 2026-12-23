@@ -124,7 +124,14 @@ try:
     CRYPTG_AVAILABLE = True
 except Exception:
     CRYPTG_AVAILABLE = False
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyParameters
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyParameters,
+)
 from telegram.error import TelegramError, RetryAfter, TimedOut, NetworkError
 from telegram.ext import (
     Application,
@@ -562,7 +569,8 @@ def _record_completed_download(chat_id: int, stored_url: str, title: Optional[st
     ckey = _canonical_history_key(stored_url)
     if not ckey:
         return
-    DOWNLOAD_HISTORY[f"{chat_id}:{ckey}"] = {
+    hkey = f"{chat_id}:lx:{ckey}" if mode == "learnix" else f"{chat_id}:{ckey}"
+    DOWNLOAD_HISTORY[hkey] = {
         "title": (title or "")[:120],
         "ts": round(time.time(), 1),
         "mode": mode,
@@ -578,18 +586,20 @@ def _record_completed_download(chat_id: int, stored_url: str, title: Optional[st
         logger.debug("Download history save warning: %s", e)
 
 
-def _lookup_previous_download(chat_id: int, stored_url: str) -> Optional[dict]:
+def _lookup_previous_download(chat_id: int, stored_url: str, mode: str = "video") -> Optional[dict]:
     ckey = _canonical_history_key(stored_url)
     if not ckey:
         return None
+    is_lx = mode == "learnix"
     # বর্তমানে চলমান বা অপেক্ষমাণ কিউতে একই লিংক আছে কিনা চেক
     active_list = ([CURRENT_RUNNING_JOB] if (CURRENT_RUNNING_JOB and not CURRENT_RUNNING_JOB.is_cancelled()) else []) + [
         w for w in WAITING_QUEUE if not w.is_cancelled()
     ]
     for aj in active_list:
-        if aj.chat_id == chat_id and _canonical_history_key(aj.url) == ckey:
+        if aj.chat_id == chat_id and ((aj.mode == "learnix") == is_lx) and _canonical_history_key(aj.url) == ckey:
             return {"title": aj.title or "", "in_queue": True}
-    rec = DOWNLOAD_HISTORY.get(f"{chat_id}:{ckey}")
+    hkey = f"{chat_id}:lx:{ckey}" if is_lx else f"{chat_id}:{ckey}"
+    rec = DOWNLOAD_HISTORY.get(hkey)
     if rec is not None:
         return {**rec, "in_queue": False}
     return None
@@ -4884,8 +4894,12 @@ def _try_turbo_hls_download(
             cached_sub_text: Optional[str] = None
 
             if explicit_h > 0:
-                under_v = [v for v in variants if v[0] == 0 or v[0] <= explicit_h]
-                chosen = (under_v or variants)[-1]
+                known_under = [v for v in variants if 0 < v[0] <= explicit_h]
+                if known_under:
+                    chosen = known_under[-1]
+                else:
+                    zero_h = [v for v in variants if v[0] == 0]
+                    chosen = zero_h[-1] if zero_h else variants[0]
             else:
                 # অটো কোয়ালিটি ("best"): মোট duration × BANDWIDTH দিয়ে প্রতিটি ভ্যারিয়েন্টের সাইজ মেপে <2GB সর্বোচ্চ রেজুলেশন বাছাই!
                 est_dur = float(extra_opts.get("_expected_duration") or 0.0)
@@ -5544,9 +5558,15 @@ def _run_ydl(url: str, extra_opts: dict, download: bool, prefer_best_quality: bo
                 seg_name = Path(direct_path_low).stem[:60] or "Direct Video"
                 return {"title": seg_name}
         elif direct_path_low.endswith(".m3u8") or ".m3u8" in direct_path_low:
-            eff_ref = custom_referer or ("https://iframe.mediadelivery.net/" if "b-cdn.net" in url.lower() else None)
-            if _try_turbo_hls_download(url, extra_opts, custom_referer=eff_ref, use_cookies=usable_cookies):
-                return _enrich_manifest_metadata(url, {"title": "playlist"})
+            if custom_referer:
+                cand_refs: list[Optional[str]] = [custom_referer]
+            elif "b-cdn.net" in url.lower() or "mediadelivery.net" in url.lower():
+                cand_refs = ["https://iframe.mediadelivery.net/", "https://redwansmethod.com/", None]
+            else:
+                cand_refs = [None]
+            for eff_ref in cand_refs:
+                if _try_turbo_hls_download(url, extra_opts, custom_referer=eff_ref, use_cookies=usable_cookies):
+                    return _enrich_manifest_metadata(url, {"title": "playlist"})
 
     if is_yt:
         strategies: list[dict] = []
@@ -5660,7 +5680,20 @@ def _download_sync(url: str, ydl_opts: dict) -> Optional[str]:
 
 
 def _format_opts_for(mode: str, quality: str) -> dict:
-    """mode: 'audio' | 'novoice' | 'video' এর জন্য yt-dlp format অপশন তৈরি করে (অটো মোডে <2GB সর্বোচ্চ রেজুলেশন)।"""
+    """mode: 'audio' | 'novoice' | 'video' | 'learnix' এর জন্য yt-dlp format অপশন তৈরি করে।"""
+    if mode == "learnix":
+        # API Course আপলোডের জন্য অটো ম্যাক্স 1080p (1080p থাকলে 1080p, না থাকলে 1080p-এর নিচে সর্বোচ্চ রেজুলেশন)
+        return {
+            "_req_mode": "video",
+            "_req_quality": "1080",
+            "format": (
+                "bestvideo[height<=1080][vcodec^=avc]+bestaudio[acodec^=mp4a]/"
+                "bestvideo[height<=1080]+bestaudio/"
+                "best[height<=1080]/"
+                "bestvideo+bestaudio/best"
+            ),
+            "merge_output_format": "mp4",
+        }
     if mode == "audio":
         return {
             "_req_mode": "audio",
@@ -5902,7 +5935,7 @@ def _cleanup_stale_files(max_age_seconds: int = 0) -> int:
     removed = 0
     keep_prefixes = ACTIVE_FILE_IDS | PROTECTED_FILE_IDS
     for f in DOWNLOAD_DIR.glob("*"):
-        if f.name.startswith(("_queue_state", "_links_cache")):
+        if f.name.startswith(("_queue_state", "_links_cache", "_learnix_config", "_download_history")):
             continue
         if any(f.name.startswith(fid) for fid in keep_prefixes):
             continue
@@ -6045,6 +6078,7 @@ WELCOME_TEXT = (
 HELP_TEXT = (
     "🛠️ <b>ফিচার তালিকা</b>\n\n"
     "🎯 স্মার্ট অটো কোয়ালিটি — যেকোনো ভিডিওতে ২GB-এর নিচে সর্বোচ্চ রেজুলেশন অটো-সিলেক্ট করে যাতে পার্ট না ভেঙে ১টি পূর্ণ ভিডিও হিসেবে আপলোড হয়\n"
+    "🎓 <b>API Course অটো-আপলোড</b> — নিচের <b>🎓 API Course</b> বাটনে চাপ দিয়ে সিঙ্গেল বা বাল্ক (Link + Title) পাঠালেই অটো ম্যাক্স <code>1080p</code> ভিডিও ও থাম্বনেইল (থাকলে) ডাউনলোড করে সরাসরি Learnix সার্ভারে আপলোড\n"
     "🎬 ম্যানুয়াল কোয়ালিটি — নিজের পছন্দমতো রেজুলেশন (360p থেকে 4K পর্যন্ত) বেছে ডাউনলোড\n"
     "☁️ 1024TeraBox & DiskWala সাপোর্ট — সব TeraBox মিরর ও DiskWala লিংক সাপোর্ট\n"
     "📦 ৫-স্লট ওভারলোড-প্রুফ কিউ — একসাথে সর্বোচ্চ ৫টি টাস্ক ১-বাই-১ সুপার-ফাস্ট প্রসেসিং\n"
@@ -6057,12 +6091,1031 @@ HELP_TEXT = (
 )
 
 
+# ---------------------------------------------------------------------------
+# 🎓 Learnix API Course অটো-আপলোড ইঞ্জিন (Single & Bulk Link + Title, <=1080p + Thumbnail)
+# ---------------------------------------------------------------------------
+LEARNIX_UPLOAD_URL = os.environ.get(
+    "LEARNIX_UPLOAD_URL",
+    "https://learnix.krishnodiaraisaobayedhighschool.site/api/auto-upload/video",
+).strip()
+LEARNIX_UPLOAD_SECRET = os.environ.get(
+    "LEARNIX_UPLOAD_SECRET",
+    "lx_auto_b92632df792555de8c05d093f839f4b5ded558db77173416",
+).strip()
+LEARNIX_CONFIG_FILE = DOWNLOAD_DIR / "_learnix_config.json"
+
+BTN_API_COURSE = "🎓 API Course"
+BTN_API_COURSE_ON = "🎓 API Course (চালু ✅)"
+BTN_API_COURSE_SETTINGS = "⚙️ কোর্স ইনফো সেটিংস"
+BTN_API_COURSE_OFF = "❌ API Course মোড বন্ধ"
+
+DEFAULT_LEARNIX_PRESET: dict[str, str] = {
+    "platform": "Redwan's Method",
+    "courseTitle": "Final Revision Premium Batch for SSC-27 (FRPB-27) Science",
+    "className": "Class 10",
+    "batchName": "SSC 2027",
+    "subjectName": "পদার্থবিজ্ঞান",
+    "chapterTitle": "অধ্যায়-০১ঃ ভৌত রাশি ও পরিমাপ",
+    "lectureNumber": "1",
+    "topic": "ভার্নিয়ার ধ্রুবক",
+    "allowDownload": "true",
+}
+
+LEARNIX_FIELD_LABELS: list[tuple[str, str]] = [
+    ("platform", "🏫 Platform"),
+    ("courseTitle", "📚 Course Title"),
+    ("className", "🎓 Class Name"),
+    ("batchName", "🗓️ Batch Name"),
+    ("subjectName", "📖 Subject Name"),
+    ("chapterTitle", "📑 Chapter Title"),
+    ("lectureNumber", "🔢 Lecture Number"),
+    ("topic", "💡 Topic"),
+    ("allowDownload", "⬇️ Allow Download"),
+]
+
+LEARNIX_KEY_ALIASES: dict[str, str] = {
+    "platform": "platform",
+    "প্ল্যাটফর্ম": "platform",
+    "coursetitle": "courseTitle",
+    "course": "courseTitle",
+    "course_title": "courseTitle",
+    "কোর্স": "courseTitle",
+    "classname": "className",
+    "class": "className",
+    "class_name": "className",
+    "ক্লাস": "className",
+    "batchname": "batchName",
+    "batch": "batchName",
+    "batch_name": "batchName",
+    "ব্যাচ": "batchName",
+    "subjectname": "subjectName",
+    "subject": "subjectName",
+    "subject_name": "subjectName",
+    "সাবজেক্ট": "subjectName",
+    "বিষয়": "subjectName",
+    "বিষয়": "subjectName",
+    "chaptertitle": "chapterTitle",
+    "chapter": "chapterTitle",
+    "chapter_title": "chapterTitle",
+    "অধ্যায়": "chapterTitle",
+    "অধ্যায়": "chapterTitle",
+    "চ্যাপ্টার": "chapterTitle",
+    "lecturenumber": "lectureNumber",
+    "lecture": "lectureNumber",
+    "lecture_number": "lectureNumber",
+    "lec": "lectureNumber",
+    "লেকচার": "lectureNumber",
+    "topic": "topic",
+    "টপিক": "topic",
+    "allowdownload": "allowDownload",
+    "allow_download": "allowDownload",
+    "title": "title",
+    "টাইটেল": "title",
+}
+
+LEARNIX_CHAT_PRESETS: dict[int, dict[str, str]] = {}
+API_COURSE_ACTIVE_CHATS: set[int] = set()
+API_COURSE_PENDING_STATE: dict[int, dict] = {}
+LEARNIX_ITEM_CACHE: dict[str, tuple[float, list[dict], Optional[int]]] = {}
+_LEARNIX_SYNC_TASK: Optional[asyncio.Task] = None
+_LAST_SYNCED_LEARNIX_JSON: Optional[str] = None
+
+_BN_DIGIT_TRANS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+
+
+def _bn_to_en_digits(val: str) -> str:
+    return (val or "").translate(_BN_DIGIT_TRANS)
+
+
+def _get_learnix_preset(chat_id: int) -> dict[str, str]:
+    preset = LEARNIX_CHAT_PRESETS.get(chat_id)
+    if preset is None:
+        preset = dict(DEFAULT_LEARNIX_PRESET)
+        LEARNIX_CHAT_PRESETS[chat_id] = preset
+    else:
+        for k, dv in DEFAULT_LEARNIX_PRESET.items():
+            if k not in preset:
+                preset[k] = dv
+    return preset
+
+
+def _serialize_learnix_config() -> str:
+    payload = {
+        "presets": {str(cid): p for cid, p in LEARNIX_CHAT_PRESETS.items()},
+        "active_chats": sorted(API_COURSE_ACTIVE_CHATS),
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _write_learnix_config_disk_sync(serialized: str) -> None:
+    tmp = LEARNIX_CONFIG_FILE.with_suffix(".tmp")
+    with contextlib.suppress(OSError):
+        tmp.write_text(serialized, encoding="utf-8")
+        tmp.replace(LEARNIX_CONFIG_FILE)
+
+
+async def _debounced_learnix_cloud_sync() -> None:
+    global _LAST_SYNCED_LEARNIX_JSON
+    await asyncio.sleep(1.5)
+    serialized = _serialize_learnix_config()
+    if serialized == _LAST_SYNCED_LEARNIX_JSON:
+        return
+    _LAST_SYNCED_LEARNIX_JSON = serialized
+    os.environ["LEARNIX_COURSE_CONFIG"] = serialized
+    await asyncio.get_running_loop().run_in_executor(None, _sync_cloud_env_var, "LEARNIX_COURSE_CONFIG", serialized)
+
+
+def _persist_learnix_config() -> None:
+    global _LEARNIX_SYNC_TASK
+    try:
+        serialized = _serialize_learnix_config()
+        _write_learnix_config_disk_sync(serialized)
+        loop = asyncio.get_running_loop()
+        if _LEARNIX_SYNC_TASK is None or _LEARNIX_SYNC_TASK.done():
+            _LEARNIX_SYNC_TASK = loop.create_task(_debounced_learnix_cloud_sync())
+    except Exception as e:
+        logger.debug("Learnix config persist warning: %s", e)
+
+
+def _load_learnix_config_on_boot() -> None:
+    raw = ""
+    if LEARNIX_CONFIG_FILE.exists():
+        with contextlib.suppress(Exception):
+            raw = LEARNIX_CONFIG_FILE.read_text(encoding="utf-8").strip()
+    if not raw:
+        raw = os.environ.get("LEARNIX_COURSE_CONFIG", "").strip()
+    if not raw:
+        return
+    with contextlib.suppress(Exception):
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            presets = data.get("presets")
+            if isinstance(presets, dict):
+                for cid_s, p_dict in presets.items():
+                    if str(cid_s).lstrip("-").isdigit() and isinstance(p_dict, dict):
+                        merged_p = dict(DEFAULT_LEARNIX_PRESET)
+                        for fk in DEFAULT_LEARNIX_PRESET:
+                            if fk in p_dict and p_dict[fk] is not None:
+                                merged_p[fk] = str(p_dict[fk]).strip()
+                        LEARNIX_CHAT_PRESETS[int(cid_s)] = merged_p
+            act = data.get("active_chats")
+            if isinstance(act, list):
+                for c_v in act:
+                    if str(c_v).lstrip("-").isdigit():
+                        API_COURSE_ACTIVE_CHATS.add(int(c_v))
+            logger.info("🎓 Learnix API Course কনফিগ লোড হয়েছে (presets=%d, active=%d)", len(LEARNIX_CHAT_PRESETS), len(API_COURSE_ACTIVE_CHATS))
+
+
+def _put_learnix_items_cache(items: list[dict], source_message_id: Optional[int] = None) -> str:
+    now_t = time.time()
+    if len(LEARNIX_ITEM_CACHE) > 300:
+        expired_k = [k for k, (ts_k, _, _) in LEARNIX_ITEM_CACHE.items() if now_t - ts_k > LINK_TTL_SECONDS]
+        for k in expired_k:
+            LEARNIX_ITEM_CACHE.pop(k, None)
+    key = uuid.uuid4().hex[:8]
+    LEARNIX_ITEM_CACHE[key] = (now_t, items, source_message_id)
+    return key
+
+
+def _get_learnix_items_cache(key: str) -> Optional[tuple[list[dict], Optional[int]]]:
+    rec = LEARNIX_ITEM_CACHE.get(key)
+    if not rec:
+        return None
+    ts_k, items, src_mid = rec
+    if time.time() - ts_k > LINK_TTL_SECONDS:
+        LEARNIX_ITEM_CACHE.pop(key, None)
+        return None
+    return items, src_mid
+
+
+def _main_reply_kb(chat_id: int, user=None) -> Optional[ReplyKeyboardMarkup]:
+    if user is not None and not _is_owner_user(user):
+        return None
+    if chat_id in API_COURSE_ACTIVE_CHATS:
+        return ReplyKeyboardMarkup(
+            [
+                [KeyboardButton(BTN_API_COURSE_ON), KeyboardButton(BTN_API_COURSE_SETTINGS)],
+                [KeyboardButton(BTN_API_COURSE_OFF)],
+            ],
+            resize_keyboard=True,
+            is_persistent=True,
+        )
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(BTN_API_COURSE)]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def _format_learnix_preset_summary_html(chat_id: int) -> str:
+    p = _get_learnix_preset(chat_id)
+    is_on = chat_id in API_COURSE_ACTIVE_CHATS
+    st_badge = "✅ <b>চালু (Active)</b>" if is_on else "⚪ <b>সাধারণ মোড</b>"
+    return (
+        f"🎓 <b>Learnix API Course অটো-আপলোড প্যানেল</b>\n"
+        f"📡 মোড স্ট্যাটাস: {st_badge} | 🎞️ কোয়ালিটি: <code>Auto Max ≤1080p</code> + 🖼️ <code>Auto Thumbnail</code>\n\n"
+        f"📋 <b>বর্তমান কোর্স ইনফো প্রিসেট:</b>\n"
+        f"• <b>Platform:</b> <code>{html.escape(p.get('platform', ''))}</code>\n"
+        f"• <b>Course:</b> <code>{html.escape(p.get('courseTitle', ''))}</code>\n"
+        f"• <b>Class:</b> <code>{html.escape(p.get('className', ''))}</code> | <b>Batch:</b> <code>{html.escape(p.get('batchName', ''))}</code>\n"
+        f"• <b>Subject:</b> <code>{html.escape(p.get('subjectName', ''))}</code>\n"
+        f"• <b>Chapter:</b> <code>{html.escape(p.get('chapterTitle', ''))}</code>\n"
+        f"• <b>Lecture No:</b> <code>{html.escape(p.get('lectureNumber', '1'))}</code> | <b>Topic:</b> <code>{html.escape(p.get('topic', ''))}</code>\n"
+        f"• <b>Allow Download:</b> <code>{html.escape(p.get('allowDownload', 'true'))}</code>\n\n"
+        f"💡 <b>যেভাবে সিঙ্গেল বা বাল্ক আপলোড দেবেন:</b>\n"
+        f"১️⃣ <b>একসাথে (Single / Bulk):</b>\n"
+        f"<code>টাইটেল ১\nhttps://video-link-1\nটাইটেল ২\nhttps://video-link-2</code>\n"
+        f"<i>(অথবা <code>টাইটেল | লিংক</code> বা আগে লিংক পরে টাইটেল দিলেও অটো বুঝে নেবে!)</i>\n"
+        f"২️⃣ <b>আলাদা ধাপে:</b> শুধু লিংক (১টি বা একাধিক) পাঠান → বট টাইটেল চাইবে → টাইটেল দিলেই সরাসরি ডাউনলোড ও Learnix-এ আপলোড হয়ে যাবে!"
+    )
+
+
+def _learnix_panel_inline_kb(chat_id: int) -> InlineKeyboardMarkup:
+    is_on = chat_id in API_COURSE_ACTIVE_CHATS
+    rows = [
+        [InlineKeyboardButton("⚙️ কোর্স ইনফো পরিবর্তন করুন", callback_data="lxcfg|menu")],
+    ]
+    if is_on:
+        rows.append([InlineKeyboardButton("❌ API Course মোড বন্ধ করুন", callback_data="lxmode|off")])
+    else:
+        rows.append([InlineKeyboardButton("✅ API Course মোড চালু করুন", callback_data="lxmode|on")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _learnix_settings_inline_kb(chat_id: int) -> InlineKeyboardMarkup:
+    p = _get_learnix_preset(chat_id)
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for fkey, flbl in LEARNIX_FIELD_LABELS:
+        if fkey == "allowDownload":
+            cur_v = "✅ true" if str(p.get(fkey, "true")).lower() in ("true", "1", "yes") else "❌ false"
+            rows.append([InlineKeyboardButton(f"{flbl}: {cur_v} (টগল করুন)", callback_data="lxcfg|toggle_dl")])
+        else:
+            pair.append(InlineKeyboardButton(flbl, callback_data=f"lxcfg|set|{fkey}"))
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+    if pair:
+        rows.append(pair)
+    rows.append([InlineKeyboardButton("🔄 ডিফল্ট প্রিসেট রিসেট", callback_data="lxcfg|reset")])
+    rows.append([InlineKeyboardButton("🔙 প্যানেলে ফিরে যান", callback_data="lxcfg|back")])
+    return InlineKeyboardMarkup(rows)
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(WELCOME_TEXT)
+    chat_id = update.effective_chat.id
+    await update.message.reply_text(
+        WELCOME_TEXT,
+        reply_markup=_main_reply_kb(chat_id, update.effective_user),
+    )
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_html(HELP_TEXT)
+    chat_id = update.effective_chat.id
+    await update.message.reply_html(
+        HELP_TEXT,
+        reply_markup=_main_reply_kb(chat_id, update.effective_user),
+    )
+
+
+async def apicourse_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not _is_owner_user(user):
+        await update.message.reply_text("এই ফিচারটি কেবল বট ওনারের জন্য নির্ধারিত।")
+        return
+    chat_id = update.effective_chat.id
+    args = [a.strip().lower() for a in (context.args or []) if a.strip()]
+    if args and args[0] in ("off", "stop", "exit", "0", "close"):
+        API_COURSE_ACTIVE_CHATS.discard(chat_id)
+        API_COURSE_PENDING_STATE.pop(chat_id, None)
+        _persist_learnix_config()
+        await update.message.reply_html(
+            "✅ <b>API Course মোড বন্ধ করা হয়েছে।</b>\nএখন লিংক পাঠালে সাধারণ টেলিগ্রাম ডাউনলোডার মেনু আসবে।",
+            reply_markup=_main_reply_kb(chat_id, user),
+        )
+        return
+
+    API_COURSE_ACTIVE_CHATS.add(chat_id)
+    API_COURSE_PENDING_STATE.pop(chat_id, None)
+    _get_learnix_preset(chat_id)
+    _persist_learnix_config()
+    await update.message.reply_html(
+        "🎓 <b>API Course অটো-আপলোড মোড চালু হয়েছে!</b>\nএখন সিঙ্গেল বা বাল্ক লিংক ও টাইটেল পাঠান 👇",
+        reply_markup=_main_reply_kb(chat_id, user),
+    )
+    await update.message.reply_html(
+        _format_learnix_preset_summary_html(chat_id),
+        reply_markup=_learnix_panel_inline_kb(chat_id),
+    )
+
+
+_SOCIAL_OR_DIRECT_DOMAINS = (
+    "youtube.com", "youtu.be", "facebook.com", "fb.watch", "instagram.com",
+    "tiktok.com", "x.com", "twitter.com", "site-ma.", "terabox", "1024tera",
+    "diskwala", "dskw.us", "vimeo.com", "dailymotion.com", "drive.google.com",
+)
+
+
+def _is_plain_referer_candidate(u: str) -> bool:
+    low = u.lower().split("?", 1)[0]
+    if any(ext in u.lower() for ext in (".m3u8", ".mpd", ".mp4", ".mkv", ".webm", ".mov", ".ts")):
+        return False
+    if any(d in u.lower() for d in _SOCIAL_OR_DIRECT_DOMAINS):
+        return False
+    return not low.endswith((".jpg", ".jpeg", ".png", ".webp"))
+
+
+def _coalesce_manifest_referer_urls(urls: list[str]) -> list[str]:
+    """পাশাপাশি থাকা (.m3u8/.mpd + কাস্টম প্যারেন্ট ওয়েবপেজ referer) জোড়াকে 'manifest\\nreferer' আকারে একত্র করে।"""
+    out: list[str] = []
+    i = 0
+    n = len(urls)
+    while i < n:
+        u1 = urls[i]
+        if i + 1 < n:
+            u2 = urls[i + 1]
+            u1_man = any(ext in u1.lower() for ext in (".m3u8", ".mpd"))
+            u2_man = any(ext in u2.lower() for ext in (".m3u8", ".mpd"))
+            if u1_man and not u2_man and _is_plain_referer_candidate(u2):
+                out.append(f"{u1}\n{u2}")
+                i += 2
+                continue
+            if u2_man and not u1_man and _is_plain_referer_candidate(u1):
+                out.append(f"{u2}\n{u1}")
+                i += 2
+                continue
+        out.append(u1)
+        i += 1
+    return out
+
+
+_KV_META_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?([A-Za-z_\u0980-\u09FF ]{2,24})\s*[:=]\s*(.+?)\s*$"
+)
+_LIST_NUM_PREFIX_RE = re.compile(r"^\s*(?:[#•*-]\s*)?(?:[\d০-৯]{1,3})\s*[.):\-]\s+")
+
+
+def _clean_title_line(raw: str) -> str:
+    s = (raw or "").strip()
+    s = s.strip("\"'`")
+    s = re.sub(r"^\s*(?:title|টাইটেল)\s*[:=\-]\s*", "", s, flags=re.IGNORECASE).strip()
+    s = s.strip("|-–—:; \t")
+    return s
+
+
+def _parse_learnix_items_from_text(msg_text: str) -> tuple[dict[str, str], list[dict], list[str], list[str]]:
+    """
+    মেসেজ টেক্সট থেকে বের করে:
+      1) meta_overrides: dict[str, str] (যেমন courseTitle=..., subjectName=..., lectureNumber=...)
+      2) paired_items: list[{"url": str, "title": Optional[str], "lecture_num": Optional[str]}]
+      3) unmatched_urls: list[str] (শুধু লিংক এসেছে, টাইটেল নেই)
+      4) unmatched_titles: list[str] (শুধু টাইটেল এসেছে, লিংক নেই)
+    """
+    meta_overrides: dict[str, str] = {}
+    inline_pairs: list[tuple[str, str]] = []
+    tokens: list[tuple[str, str]] = []  # ("title", text) | ("url", url_str)
+
+    for raw_ln in (msg_text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+
+        ln_urls = [u.rstrip(",;)") for u in URL_REGEX.findall(ln) if u.rstrip(",;)")]
+        if not ln_urls:
+            m_kv = _KV_META_LINE_RE.match(ln)
+            if m_kv:
+                raw_k = re.sub(r"\s+", "_", m_kv.group(1).strip().lower())
+                mapped_k = LEARNIX_KEY_ALIASES.get(raw_k) or LEARNIX_KEY_ALIASES.get(raw_k.replace("_", ""))
+                val_k = m_kv.group(2).strip().strip("\"'")
+                if mapped_k and mapped_k != "title" and val_k:
+                    if mapped_k == "allowDownload":
+                        val_k = "true" if val_k.lower() in ("true", "1", "yes", "on", "হ্যাঁ") else "false"
+                    elif mapped_k == "lectureNumber":
+                        val_k = _bn_to_en_digits(val_k)
+                    meta_overrides[mapped_k] = val_k
+                    continue
+                if mapped_k == "title" and val_k:
+                    tokens.append(("title", _clean_title_line(val_k)))
+                    continue
+            cleaned_t = _clean_title_line(ln)
+            if cleaned_t:
+                tokens.append(("title", cleaned_t))
+            continue
+
+        # লাইনে ১টি বা একাধিক URL আছে — লাইনের বাকি অংশে টাইটেল আছে কিনা দেখা
+        remainder = ln
+        for u_tok in ln_urls:
+            remainder = remainder.replace(u_tok, " ")
+        remainder = re.sub(r"\s+", " ", remainder).strip()
+        # শুধু নম্বর যেমন "1." বা "|" থাকলে সেটি টাইটেল নয়
+        rem_no_num = _LIST_NUM_PREFIX_RE.sub("", remainder).strip("|-–—:;()[] \t")
+        coalesced_ln_urls = _coalesce_manifest_referer_urls(ln_urls)
+
+        if rem_no_num and len(coalesced_ln_urls) == 1 and len(rem_no_num) >= 2:
+            t_clean = _clean_title_line(_LIST_NUM_PREFIX_RE.sub("", remainder))
+            inline_pairs.append((coalesced_ln_urls[0], t_clean))
+            tokens.append(("pair", f"{len(inline_pairs) - 1}"))
+        else:
+            for cu in coalesced_ln_urls:
+                tokens.append(("url", cu))
+
+    # যদি পাশে-বসা .m3u8 ও referer আলাদা লাইনে এসে থাকে, তাদের একত্র করা
+    merged_tokens: list[tuple[str, str]] = []
+    idx_t = 0
+    while idx_t < len(tokens):
+        tk_kind, tk_val = tokens[idx_t]
+        if tk_kind == "url" and "\n" not in tk_val and idx_t + 1 < len(tokens) and tokens[idx_t + 1][0] == "url" and "\n" not in tokens[idx_t + 1][1]:
+            pair_try = _coalesce_manifest_referer_urls([tk_val, tokens[idx_t + 1][1]])
+            if len(pair_try) == 1:
+                merged_tokens.append(("url", pair_try[0]))
+                idx_t += 2
+                continue
+        merged_tokens.append((tk_kind, tk_val))
+        idx_t += 1
+
+    # নিখুঁত পেয়ারিং লজিক:
+    # কেস A: সব টোকেনই যদি শুধু url হয় -> unmatched_urls
+    # কেস B: সব টোকেনই যদি শুধু title হয় -> unmatched_titles
+    # কেস C: মিশ্র টোকেন (Title\nURL\nTitle\nURL বা URL\nTitle বা Nটি Title এরপর Nটি URL বা ইনলাইন পেয়ার)
+    only_urls = [v for k, v in merged_tokens if k == "url"]
+    only_titles = [v for k, v in merged_tokens if k == "title"]
+
+    if not inline_pairs and only_urls and not only_titles:
+        return meta_overrides, [], only_urls, []
+    if not inline_pairs and only_titles and not only_urls:
+        # একাধিক লাইনের টাইটেলে সামনে "1. " লিস্ট সিরিয়াল থাকলে পরিষ্কার করা
+        norm_titles = [_clean_title_line(_LIST_NUM_PREFIX_RE.sub("", t)) or t for t in only_titles]
+        return meta_overrides, [], [], norm_titles
+
+    # যদি ইনলাইন পেয়ার না থাকে এবং মোট title সংখ্যা == মোট url সংখ্যা হয়, তাহলে ক্রমানুসারে 1-to-1 পেয়ার করা সবচেয়ে নির্ভুল
+    # (এতে Title1\nURL1\nTitle2\nURL2, URL1\nTitle1\nURL2\nTitle2 এবং Title1\nTitle2\nURL1\nURL2 — তিনটিই ১০০% নিখুঁতভাবে মেলে!)
+    paired_items: list[dict] = []
+    if not inline_pairs and len(only_urls) == len(only_titles) and len(only_urls) > 0:
+        for u_v, t_v in zip(only_urls, only_titles):
+            t_norm = _clean_title_line(_LIST_NUM_PREFIX_RE.sub("", t_v)) if len(only_urls) > 1 else (_clean_title_line(t_v) or t_v)
+            paired_items.append({"url": u_v, "title": t_norm or t_v})
+        return meta_overrides, paired_items, [], []
+
+    # অন্যথায় টোকেন স্ট্রিম ধরে ক্রমানুসারে পেয়ারিং (ইনলাইন পেয়ার + অ্যাডজাসেন্ট Title/URL সহ)
+    pending_title: Optional[str] = None
+    for tk_kind, tk_val in merged_tokens:
+        if tk_kind == "pair":
+            u_p, t_p = inline_pairs[int(tk_val)]
+            paired_items.append({"url": u_p, "title": t_p})
+            pending_title = None
+        elif tk_kind == "title":
+            t_c = _clean_title_line(_LIST_NUM_PREFIX_RE.sub("", tk_val)) or tk_val
+            if pending_title is None and paired_items and paired_items[-1].get("title") is None:
+                # ঠিক আগের URL-টির পরে টাইটেল এসেছে (URL\nTitle ফরম্যাট)
+                paired_items[-1]["title"] = t_c
+            else:
+                pending_title = f"{pending_title} - {t_c}" if pending_title else t_c
+        elif tk_kind == "url":
+            paired_items.append({"url": tk_val, "title": pending_title})
+            pending_title = None
+
+    # যদি মাত্র ১টি টাইটেল ও একাধিক URL দেওয়া হয়ে থাকে, বাকিগুলোতে Part 1..N বসিয়ে দেওয়া
+    if len(only_titles) == 1 and len(paired_items) > 1 and sum(1 for it in paired_items if it.get("title")) == 1:
+        base_t = only_titles[0]
+        for idx_p, it in enumerate(paired_items, start=1):
+            it["title"] = f"{base_t} Part {idx_p}"
+
+    return meta_overrides, paired_items, [], []
+
+
+def _download_learnix_thumbnail_sync(stored_url: str, file_id: str, info_hint: Optional[dict] = None) -> tuple[Optional[Path], Optional[dict]]:
+    """
+    সোর্স লিংকে থাম্বনেইল অ্যাভেইলেবল থাকলে ডাউনলোড করে JPEG (.jpg) ফরম্যাটে নরমালাইজ করে রিটার্ন করে।
+    থাম্বনেইল না থাকলে (None, info) রিটার্ন করে যাতে থাম্বনেইল ছাড়াই ভিডিও আপলোড সম্পন্ন হয়।
+    """
+    clean_u, custom_ref = _unpack_stored_url(stored_url)
+    info: dict = dict(info_hint or {})
+    if not info:
+        cached = _get_cached_extract_info(clean_u)
+        if isinstance(cached, dict):
+            info = dict(cached)
+    if not info or (not info.get("thumbnail") and not info.get("thumbnails")):
+        with contextlib.suppress(Exception):
+            extracted = _extract_info_sync(stored_url)
+            if isinstance(extracted, dict):
+                info = extracted
+
+    cand_urls: list[str] = []
+    thumbnails = info.get("thumbnails") or []
+    if isinstance(thumbnails, list) and thumbnails:
+        scored: list[tuple[int, str]] = []
+        for t_obj in thumbnails:
+            if isinstance(t_obj, dict) and isinstance(t_obj.get("url"), str) and t_obj["url"].startswith("http"):
+                area = int(t_obj.get("width") or 0) * int(t_obj.get("height") or 0)
+                pref = int(t_obj.get("preference") or 0)
+                scored.append((area + pref * 100, t_obj["url"]))
+        for _, tu in sorted(scored, reverse=True):
+            if tu not in cand_urls:
+                cand_urls.append(tu)
+
+    direct_th = info.get("thumbnail")
+    if isinstance(direct_th, str) and direct_th.startswith("http") and direct_th not in cand_urls:
+        cand_urls.insert(0, direct_th)
+
+    # Bunny Stream HLS (.m3u8) লিংক হলে ডিফল্ট thumbnail.jpg ও preview.webp ফলব্যাক চেক
+    low_clean = clean_u.lower().split("?", 1)[0]
+    if ("b-cdn.net/" in low_clean or "mediadelivery.net/" in low_clean) and low_clean.endswith(".m3u8"):
+        base_dir = clean_u.split("?", 1)[0].rsplit("/", 1)[0]
+        for b_th in (f"{base_dir}/thumbnail.jpg", f"{base_dir}/preview.webp"):
+            if b_th not in cand_urls:
+                cand_urls.append(b_th)
+
+    if not cand_urls:
+        return None, (info or None)
+
+    ref_candidates: list[Optional[str]] = []
+    if custom_ref:
+        ref_candidates.append(custom_ref)
+    if "b-cdn.net" in clean_u.lower() or "mediadelivery.net" in clean_u.lower() or any("b-cdn.net" in cu.lower() for cu in cand_urls):
+        for br in ("https://iframe.mediadelivery.net/", "https://redwansmethod.com/"):
+            if br not in ref_candidates:
+                ref_candidates.append(br)
+    ref_candidates.append(None)
+
+    proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+    raw_path = DOWNLOAD_DIR / f"{file_id}_lxthumb_raw.bin"
+    out_jpg = DOWNLOAD_DIR / f"{file_id}_lxthumb.jpg"
+
+    for t_url in cand_urls[:4]:
+        for ref_try in ref_candidates:
+            hdrs = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "image/avif,image/webp,image/apng,image/jpeg,image/*,*/*;q=0.8",
+            }
+            if ref_try:
+                hdrs["Referer"] = ref_try
+            try:
+                with requests.get(t_url, headers=hdrs, proxies=proxies, timeout=15, stream=True) as resp:
+                    if resp.status_code != 200:
+                        continue
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if "text/html" in ctype or "application/json" in ctype:
+                        continue
+                    buf = bytearray()
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > 15 * 1024 * 1024:
+                            break
+                    if len(buf) < 256 or len(buf) > 15 * 1024 * 1024:
+                        continue
+                    head_b = bytes(buf[:32]).lstrip()
+                    if head_b.startswith((b"<!DOCTYPE", b"<html", b"<HTML", b"{")):
+                        continue
+                    # নেটিভ JPEG ম্যাজিক বাইটস (\xff\xd8\xff)
+                    if buf[:3] == b"\xff\xd8\xff":
+                        out_jpg.write_bytes(bytes(buf))
+                        return out_jpg, (info or None)
+                    # WebP / PNG / AVIF হলে ffmpeg দিয়ে স্ট্যান্ডার্ড JPEG-এ কনভার্ট
+                    raw_path.write_bytes(bytes(buf))
+                    if FFMPEG_AVAILABLE:
+                        try:
+                            _run_ffmpeg(["-threads", "1", "-i", str(raw_path), "-frames:v", "1", "-q:v", "2", str(out_jpg)], timeout=15)
+                            raw_path.unlink(missing_ok=True)
+                            if out_jpg.exists() and out_jpg.stat().st_size > 200:
+                                return out_jpg, (info or None)
+                        except Exception:
+                            raw_path.unlink(missing_ok=True)
+                    else:
+                        raw_path.replace(out_jpg)
+                        return out_jpg, (info or None)
+            except Exception:
+                continue
+
+    raw_path.unlink(missing_ok=True)
+    out_jpg.unlink(missing_ok=True)
+    return None, (info or None)
+
+
+class _StreamingMultipartBody:
+    """
+    জিরো-RAM-ব্লোট স্ট্রিমিং multipart/form-data বডি রিডার:
+    বড় লেকচার ভিডিও (৫০০MB–৪GB+) ডিস্ক থেকে ২৫৬KB চাঙ্কে সরাসরি সকেটে স্ট্রিম করে,
+    নিখুঁত Content-Length বজায় রাখে এবং রিয়েল-টাইম ProgressTracker ও ইনস্ট্যান্ট Cancel সাপোর্ট দেয়।
+    """
+
+    def __init__(
+        self,
+        text_fields: list[tuple[str, str]],
+        files: list[tuple[str, str, Path, str]],
+        boundary: Optional[str] = None,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        on_eof: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self.boundary = boundary or f"----LearnixAutoUpload{uuid.uuid4().hex}"
+        self.content_type = f"multipart/form-data; boundary={self.boundary}"
+        self._on_progress = on_progress
+        self._cancel_check = cancel_check
+        self._on_eof = on_eof
+        self._eof_fired = False
+
+        # প্রতিটি সেগমেন্ট হয় bytes অথবা (Path, file_size)
+        self._segments: list[object] = []
+        b_bytes = self.boundary.encode("ascii")
+
+        for fk, fv in text_fields:
+            safe_k = fk.replace('"', "")
+            hdr = (
+                b"--" + b_bytes + b"\r\n"
+                + f'Content-Disposition: form-data; name="{safe_k}"\r\n\r\n'.encode("utf-8")
+                + str(fv).encode("utf-8")
+                + b"\r\n"
+            )
+            self._segments.append(hdr)
+
+        for field_name, filename, fpath, mime_type in files:
+            safe_fn = filename.replace('"', "_").replace("\r", "").replace("\n", "")
+            fsize = int(fpath.stat().st_size)
+            hdr = (
+                b"--" + b_bytes + b"\r\n"
+                + f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_fn}"\r\n'.encode("utf-8")
+                + f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8")
+            )
+            self._segments.append(hdr)
+            self._segments.append((fpath, fsize))
+            self._segments.append(b"\r\n")
+
+        self._segments.append(b"--" + b_bytes + b"--\r\n")
+        self._total_len = sum(len(s) if isinstance(s, (bytes, bytearray)) else int(s[1]) for s in self._segments)
+        self._seg_idx = 0
+        self._seg_offset = 0
+        self._cur_fh = None
+        self._cur_file_rem = 0
+        self._bytes_read = 0
+
+    def __len__(self) -> int:
+        return self._total_len
+
+    @property
+    def len(self) -> int:
+        return self._total_len
+
+    def close(self) -> None:
+        if self._cur_fh is not None:
+            with contextlib.suppress(Exception):
+                self._cur_fh.close()
+            self._cur_fh = None
+
+    def read(self, size: int = 262144) -> bytes:
+        if self._cancel_check and self._cancel_check():
+            self.close()
+            raise DownloadCancelledError("API Course আপলোড বাতিল করা হয়েছে")
+
+        if size is None or size < 0:
+            size = 262144
+        if size == 0:
+            return b""
+
+        out = bytearray()
+        while len(out) < size and self._seg_idx < len(self._segments):
+            if self._cancel_check and self._cancel_check():
+                self.close()
+                raise DownloadCancelledError("API Course আপলোড বাতিল করা হয়েছে")
+
+            seg = self._segments[self._seg_idx]
+            need = size - len(out)
+            if isinstance(seg, (bytes, bytearray)):
+                chunk = seg[self._seg_offset : self._seg_offset + need]
+                out.extend(chunk)
+                self._seg_offset += len(chunk)
+                if self._seg_offset >= len(seg):
+                    self._seg_idx += 1
+                    self._seg_offset = 0
+            else:
+                fpath, fsize = seg
+                if self._cur_fh is None:
+                    self._cur_fh = open(fpath, "rb")
+                    self._cur_file_rem = fsize
+                if self._cur_file_rem <= 0:
+                    self.close()
+                    self._seg_idx += 1
+                    self._seg_offset = 0
+                    continue
+                to_read = min(need, self._cur_file_rem, 262144)
+                chunk = self._cur_fh.read(to_read)
+                if not chunk:
+                    self.close()
+                    self._seg_idx += 1
+                    self._seg_offset = 0
+                    continue
+                out.extend(chunk)
+                self._cur_file_rem -= len(chunk)
+                if self._cur_file_rem <= 0:
+                    self.close()
+                    self._seg_idx += 1
+                    self._seg_offset = 0
+
+        if out:
+            self._bytes_read += len(out)
+            if self._on_progress is not None:
+                self._on_progress(min(self._bytes_read, self._total_len), self._total_len)
+            if not self._eof_fired and self._bytes_read >= self._total_len:
+                self._eof_fired = True
+                if self._on_eof is not None:
+                    with contextlib.suppress(Exception):
+                        self._on_eof()
+            return bytes(out)
+
+        self.close()
+        if not self._eof_fired:
+            self._eof_fired = True
+            if self._on_eof is not None:
+                with contextlib.suppress(Exception):
+                    self._on_eof()
+        return b""
+
+
+class LearnixAPIError(RuntimeError):
+    """Learnix সার্ভার থেকে নন-রিট্রাইয়েবল (4xx) ভ্যালিডেশন বা অথেনটিকেশন এরর এলে তাৎক্ষণিক জানানোর এক্সেপশন।"""
+
+
+def _upload_to_learnix_sync(
+    video_path: Path,
+    thumb_path: Optional[Path],
+    fields: dict[str, str],
+    tracker: Optional[ProgressTracker] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    on_stream_finished: Optional[Callable[[], None]] = None,
+    upload_url: Optional[str] = None,
+    upload_secret: Optional[str] = None,
+) -> dict:
+    target_endpoint = (upload_url or LEARNIX_UPLOAD_URL).strip()
+    secret_val = (upload_secret or LEARNIX_UPLOAD_SECRET).strip()
+
+    # ভিডিও কন্টেইনার .mp4 না হলে (যেমন .mkv/.webm/.ts) স্ট্যান্ডার্ড MP4-এ ফাস্ট-রিমাক্স (-c copy)
+    send_video_path = video_path
+    remuxed_tmp: Optional[Path] = None
+    if send_video_path.suffix.lower() != ".mp4" and FFMPEG_AVAILABLE:
+        cand_mp4 = send_video_path.with_name(f"{send_video_path.stem}_lx.mp4")
+        try:
+            _run_ffmpeg(["-i", str(send_video_path), "-c", "copy", "-movflags", "+faststart", str(cand_mp4)], timeout=600)
+            if cand_mp4.exists() and cand_mp4.stat().st_size > 0:
+                send_video_path = cand_mp4
+                remuxed_tmp = cand_mp4
+        except Exception as r_err:
+            logger.debug("Learnix fast-remux skipped (%s), sending original container", r_err)
+            cand_mp4.unlink(missing_ok=True)
+
+    ext_low = send_video_path.suffix.lower()
+    video_mime = {
+        ".mp4": "video/mp4",
+        ".mkv": "video/x-matroska",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+    }.get(ext_low, "video/mp4")
+    lec_no_slug = re.sub(r"[^0-9A-Za-z_-]+", "", str(fields.get("lectureNumber") or "1")) or "1"
+    video_filename = f"lecture-{lec_no_slug.zfill(2)}{ext_low or '.mp4'}"
+
+    ordered_keys = [
+        "platform",
+        "courseTitle",
+        "className",
+        "batchName",
+        "subjectName",
+        "chapterTitle",
+        "lectureNumber",
+        "topic",
+        "title",
+        "durationSec",
+        "allowDownload",
+    ]
+    text_tuples: list[tuple[str, str]] = []
+    for k in ordered_keys:
+        v = str(fields.get(k) if fields.get(k) is not None else "").strip()
+        if v != "":
+            text_tuples.append((k, v))
+
+    file_tuples: list[tuple[str, str, Path, str]] = [
+        ("video", video_filename, send_video_path, video_mime),
+    ]
+    if thumb_path is not None and thumb_path.exists() and thumb_path.stat().st_size > 0:
+        file_tuples.append(("thumbnail", f"thumb-{lec_no_slug.zfill(2)}.jpg", thumb_path, "image/jpeg"))
+
+    def _prog_cb(done_b: int, tot_b: int) -> None:
+        if tracker is not None:
+            tracker.report(done_b, tot_b)
+
+    last_exc: Optional[Exception] = None
+    try:
+        for attempt in range(1, 4):
+            if cancel_check and cancel_check():
+                raise DownloadCancelledError("API Course আপলোড বাতিল করা হয়েছে")
+            body = _StreamingMultipartBody(
+                text_fields=text_tuples,
+                files=file_tuples,
+                on_progress=_prog_cb,
+                cancel_check=cancel_check,
+                on_eof=on_stream_finished if attempt == 1 else None,
+            )
+            hdrs = {
+                "X-Learnix-Upload-Secret": secret_val,
+                "Content-Type": body.content_type,
+                "Content-Length": str(len(body)),
+                "Accept": "application/json",
+                "User-Agent": "LearnixAutoUploader/2.0",
+            }
+            try:
+                resp = requests.post(
+                    target_endpoint,
+                    data=body,
+                    headers=hdrs,
+                    timeout=(30, 1800),
+                )
+            except DownloadCancelledError:
+                raise
+            except Exception as net_err:
+                last_exc = net_err
+                if cancel_check and cancel_check():
+                    raise DownloadCancelledError("API Course আপলোড বাতিল করা হয়েছে")
+                if attempt < 3:
+                    wait_s = 2 ** attempt
+                    logger.warning("Learnix upload network retry %d/3 in %ds: %s", attempt, wait_s, net_err)
+                    time.sleep(wait_s)
+                    continue
+                raise
+            finally:
+                body.close()
+
+            if 200 <= resp.status_code < 300:
+                try:
+                    data = resp.json()
+                    return data if isinstance(data, dict) else {"raw": data}
+                except Exception:
+                    return {"status_code": resp.status_code, "raw_text": (resp.text or "")[:400]}
+
+            err_detail = (resp.text or "").strip()[:450]
+            with contextlib.suppress(Exception):
+                j_err = resp.json()
+                if isinstance(j_err, dict):
+                    err_detail = str(j_err.get("error") or j_err.get("message") or err_detail)
+
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                wait_s = 3 * attempt
+                logger.warning("Learnix HTTP %d retry %d/3 in %ds: %s", resp.status_code, attempt, wait_s, err_detail[:180])
+                time.sleep(wait_s)
+                continue
+
+            raise LearnixAPIError(f"Learnix API HTTP {resp.status_code}: {err_detail}")
+    finally:
+        if remuxed_tmp is not None:
+            remuxed_tmp.unlink(missing_ok=True)
+
+    raise last_exc or RuntimeError("Learnix API আপলোড ব্যর্থ হয়েছে")
+
+
+async def _deliver_to_learnix(
+    context: object,
+    chat_id: int,
+    status_message_id: int,
+    filepath: Path,
+    thumb_path: Optional[Path],
+    extracted_title: Optional[str],
+    info_hint: Optional[dict],
+    job: Optional["DownloadJob"] = None,
+) -> None:
+    loop = asyncio.get_running_loop()
+    cancel_check = job.is_cancelled if job else None
+    cancel_markup = _cancel_kb(job.job_id) if job else None
+    tag = job.item_tag if job else ""
+    src_msg_id = job.source_message_id if job else None
+
+    if cancel_check and cancel_check():
+        raise DownloadCancelledError()
+
+    w, h, probed_dur = await loop.run_in_executor(None, _ffprobe_video_meta, filepath)
+    hint_dur = int(float((info_hint or {}).get("duration") or 0))
+    dur_sec = probed_dur if probed_dur > 0 else max(0, hint_dur)
+
+    preset = dict(_get_learnix_preset(chat_id))
+    job_meta = dict((job.learnix_meta if job and job.learnix_meta else {}) or {})
+    merged_meta = {**preset, **job_meta}
+
+    final_title = str(merged_meta.get("title") or (job.title if job and job.title else "") or extracted_title or "Lecture Video").strip()
+    if len(final_title) < 2:
+        final_title = f"Lecture {merged_meta.get('lectureNumber', '1')}"
+
+    fields_payload: dict[str, str] = {
+        "platform": str(merged_meta.get("platform") or DEFAULT_LEARNIX_PRESET["platform"]),
+        "courseTitle": str(merged_meta.get("courseTitle") or DEFAULT_LEARNIX_PRESET["courseTitle"]),
+        "className": str(merged_meta.get("className") or DEFAULT_LEARNIX_PRESET["className"]),
+        "batchName": str(merged_meta.get("batchName") or DEFAULT_LEARNIX_PRESET["batchName"]),
+        "subjectName": str(merged_meta.get("subjectName") or DEFAULT_LEARNIX_PRESET["subjectName"]),
+        "chapterTitle": str(merged_meta.get("chapterTitle") or DEFAULT_LEARNIX_PRESET["chapterTitle"]),
+        "lectureNumber": str(merged_meta.get("lectureNumber") or "1"),
+        "topic": str(merged_meta.get("topic") or final_title),
+        "title": final_title,
+        "durationSec": str(dur_sec),
+        "allowDownload": str(merged_meta.get("allowDownload") or "true"),
+    }
+
+    ul_tracker = ProgressTracker(
+        loop,
+        context.bot,
+        chat_id,
+        status_message_id,
+        f"🎓 {tag}API Course সার্ভারে আপলোড হচ্ছে",
+        reply_markup=cancel_markup,
+        cancel_check=cancel_check,
+    )
+
+    def _notify_server_saving() -> None:
+        ul_tracker.close()
+        if cancel_check and cancel_check():
+            return
+
+        async def _edit_saving() -> None:
+            if _chat_flood_remaining(chat_id) > 0:
+                return
+            with contextlib.suppress(TelegramError):
+                await context.bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=status_message_id,
+                    text=(
+                        f"⚙️ <b>{html.escape(tag)}ফাইল পাঠানো ১০০% সম্পন্ন!</b>\n"
+                        f"☁️ Learnix সার্ভারে ভিডিও প্রসেস ও ডাটাবেসে সেভ হচ্ছে, অনুগ্রহ করে অপেক্ষা করুন... ⏳\n"
+                        f"🎬 <i>{html.escape(final_title[:100])}</i>"
+                    ),
+                    parse_mode="HTML",
+                    reply_markup=cancel_markup,
+                )
+
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(lambda: loop.create_task(_edit_saving()))
+
+    try:
+        api_res = await loop.run_in_executor(
+            None,
+            _upload_to_learnix_sync,
+            filepath,
+            thumb_path,
+            fields_payload,
+            ul_tracker,
+            cancel_check,
+            _notify_server_saving,
+            None,
+            None,
+        )
+    finally:
+        ul_tracker.close()
+
+    if job is not None:
+        _record_completed_download(chat_id, job.url, final_title, "learnix", str(h or 1080))
+
+    file_sz_str = _format_size(filepath.stat().st_size) if filepath.exists() else ""
+    thumb_badge = "✅ যুক্ত হয়েছে" if (thumb_path and thumb_path.exists()) else "⚪ সোর্সে নেই (স্কিপ)"
+    res_badge = f"{h}p" if h > 0 else "≤1080p"
+    dur_badge = _format_eta(dur_sec) if dur_sec > 0 else f"{dur_sec}s"
+
+    extra_id_line = ""
+    if isinstance(api_res, dict):
+        v_sub = api_res.get("video")
+        d_sub = api_res.get("data")
+        vid_id = (
+            api_res.get("id")
+            or api_res.get("videoId")
+            or api_res.get("lectureId")
+            or (v_sub.get("id") if isinstance(v_sub, dict) else None)
+            or (d_sub.get("id") if isinstance(d_sub, dict) else None)
+        )
+        if vid_id:
+            extra_id_line = f"\n🆔 <b>Video ID:</b> <code>{html.escape(str(vid_id))}</code>"
+
+    done_html = (
+        f"✅ <b>{html.escape(tag)}API Course-এ সফলভাবে আপলোড সম্পন্ন!</b>\n\n"
+        f"🎬 <b>Title:</b> <code>{html.escape(final_title)}</code>\n"
+        f"📚 <b>Course:</b> <code>{html.escape(fields_payload['courseTitle'])}</code>\n"
+        f"📖 <b>Subject:</b> <code>{html.escape(fields_payload['subjectName'])}</code> | 🔢 <b>Lecture:</b> <code>{html.escape(fields_payload['lectureNumber'])}</code>\n"
+        f"📑 <b>Chapter:</b> <code>{html.escape(fields_payload['chapterTitle'])}</code>\n"
+        f"💡 <b>Topic:</b> <code>{html.escape(fields_payload['topic'])}</code>\n"
+        f"🎞️ <b>Quality:</b> <code>{html.escape(res_badge)}</code> | 📦 <b>Size:</b> <code>{html.escape(file_sz_str)}</code> | ⏱️ <b>Duration:</b> <code>{html.escape(dur_badge)} ({dur_sec}s)</code>\n"
+        f"🖼️ <b>Thumbnail:</b> {thumb_badge}{extra_id_line}"
+    )
+
+    try:
+        await context.bot.send_message(
+            chat_id,
+            done_html,
+            parse_mode="HTML",
+            reply_parameters=_reply_params(src_msg_id),
+        )
+        with contextlib.suppress(TelegramError):
+            await context.bot.delete_message(chat_id=chat_id, message_id=status_message_id)
+    except TelegramError:
+        with contextlib.suppress(TelegramError):
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=status_message_id,
+                text=done_html,
+                parse_mode="HTML",
+                reply_markup=None,
+            )
 
 
 def _clean_url_params(url: str, keep_params: Optional[set[str]] = None) -> str:
@@ -6342,6 +7395,7 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         cmd_parts = stripped_cmd.split()
         cmd_key = cmd_parts[0].split("@", 1)[0].lower()
         cmd_map = {
+            "/apicourse": apicourse_cmd,
             "/tglogin": tglogin_cmd,
             "/tgcode": tgcode_cmd,
             "/tg2fa": tg2fa_cmd,
@@ -6358,6 +7412,31 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             context.args = cmd_parts[1:]
             await cmd_map[cmd_key](update, context)
             return
+
+    # 🎓 নিচের ReplyKeyboard বাটন হ্যান্ডলিং (API Course চালু / সেটিংস / বন্ধ)
+    if stripped_cmd in (BTN_API_COURSE, BTN_API_COURSE_ON):
+        if not _is_owner_user(user):
+            await update.message.reply_text("এই ফিচারটি কেবল বট ওনারের জন্য নির্ধারিত।")
+            return
+        context.args = []
+        await apicourse_cmd(update, context)
+        return
+
+    if stripped_cmd == BTN_API_COURSE_SETTINGS:
+        if not _is_owner_user(user):
+            return
+        await update.message.reply_html(
+            _format_learnix_preset_summary_html(chat_id) + "\n\n👇 <b>যে ফিল্ডটি পরিবর্তন করতে চান সেটিতে ট্যাপ করুন:</b>",
+            reply_markup=_learnix_settings_inline_kb(chat_id),
+        )
+        return
+
+    if stripped_cmd == BTN_API_COURSE_OFF:
+        if not _is_owner_user(user):
+            return
+        context.args = ["off"]
+        await apicourse_cmd(update, context)
+        return
 
     # ওনার সরাসরি চ্যাটে Netscape কুকিজ টেক্সট পেস্ট করলে কুকিজ সেভ করে ইউজারের কুকি টেক্সট মেসেজটি সাথে সাথে ডিলিট করে দেওয়া!
     if user and (not OWNER_ID or str(user.id) == str(OWNER_ID)) and _is_netscape_cookie_text(msg_text):
@@ -6397,10 +7476,229 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     else:
         urls = URL_REGEX.findall(msg_text)
 
+    # 🎓 ওনারের API Course ইন্টারেক্টিভ স্টেট ও মোড হ্যান্ডলিং
+    if _is_owner_user(user):
+        pend_st = API_COURSE_PENDING_STATE.get(chat_id)
+        if pend_st and (time.time() - float(pend_st.get("ts") or 0)) > 3600:
+            API_COURSE_PENDING_STATE.pop(chat_id, None)
+            pend_st = None
+
+        # ১) নির্দিষ্ট একটি কোর্স ফিল্ড এডিট করার ইনপুট অপেক্ষমাণ থাকলে (যেমন Subject / Chapter / Lecture No)
+        if pend_st and pend_st.get("type") == "edit_field" and not urls:
+            fkey = str(pend_st.get("field") or "")
+            new_val = msg_text.strip()
+            if fkey == "lectureNumber":
+                new_val = _bn_to_en_digits(new_val)
+            if new_val:
+                preset = _get_learnix_preset(chat_id)
+                preset[fkey] = new_val
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                _persist_learnix_config()
+                await context.bot.send_message(
+                    chat_id,
+                    f"✅ <b>{html.escape(fkey)}</b> আপডেট হয়েছে: <code>{html.escape(new_val)}</code>\n\n"
+                    + _format_learnix_preset_summary_html(chat_id),
+                    parse_mode="HTML",
+                    reply_markup=_learnix_settings_inline_kb(chat_id),
+                    reply_parameters=_reply_params(input_msg_id),
+                )
+                return
+
+        # ২) আগে লিংক দেওয়া হয়েছিল (lxsingle / lxbulk / API Course মোডে), এখন টাইটেল পাঠিয়েছে
+        if pend_st and pend_st.get("type") == "need_titles" and not urls:
+            p_urls: list[str] = list(pend_st.get("urls") or [])
+            p_meta: dict[str, str] = dict(pend_st.get("meta_overrides") or {})
+            src_mid_p = pend_st.get("source_message_id") or input_msg_id
+            ov_new, _, _, given_titles = _parse_learnix_items_from_text(msg_text)
+            if ov_new:
+                preset = _get_learnix_preset(chat_id)
+                preset.update(ov_new)
+                _persist_learnix_config()
+                p_meta.update(ov_new)
+
+            if not given_titles and ov_new:
+                await context.bot.send_message(
+                    chat_id,
+                    "✅ কোর্স ইনফো আপডেট হয়েছে! এখন ভিডিওটির <b>Title (টাইটেল)</b> পাঠান 👇",
+                    parse_mode="HTML",
+                    reply_parameters=_reply_params(input_msg_id),
+                )
+                return
+
+            if len(p_urls) == 1:
+                full_t = " - ".join(given_titles).strip()
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                await _start_learnix_submission(
+                    context,
+                    chat_id,
+                    [{"url": p_urls[0], "title": full_t}],
+                    meta_overrides=p_meta,
+                    source_message_id=src_mid_p,
+                )
+                return
+
+            if len(given_titles) == len(p_urls):
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                items_ready = [{"url": u_i, "title": t_i} for u_i, t_i in zip(p_urls, given_titles)]
+                await _start_learnix_submission(
+                    context,
+                    chat_id,
+                    items_ready,
+                    meta_overrides=p_meta,
+                    source_message_id=src_mid_p,
+                )
+                return
+
+            if len(given_titles) == 1 and len(p_urls) > 1:
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                base_t = given_titles[0]
+                items_ready = [{"url": u_i, "title": f"{base_t} Part {idx_i}"} for idx_i, u_i in enumerate(p_urls, start=1)]
+                await _start_learnix_submission(
+                    context,
+                    chat_id,
+                    items_ready,
+                    meta_overrides=p_meta,
+                    source_message_id=src_mid_p,
+                )
+                return
+
+            await context.bot.send_message(
+                chat_id,
+                f"⚠️ আপনার অপেক্ষমাণ লিংক আছে <b>{len(p_urls)}টি</b>, কিন্তু টাইটেল পাঠিয়েছেন <b>{len(given_titles)} লাইন</b>!\n"
+                f"দয়া করে প্রতি লাইনে ১টি করে মোট <b>{len(p_urls)}টি টাইটেল</b> পাঠান (অথবা ১ লাইনের কমন টাইটেল দিলে অটো Part 1..{len(p_urls)} বসে যাবে)।",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("⚡ সব অটো ভিডিও টাইটেলে আপলোড করুন", callback_data="lxauto|pending")],
+                        [InlineKeyboardButton("❌ বাতিল করুন", callback_data="lxpendcancel")],
+                    ]
+                ),
+                reply_parameters=_reply_params(input_msg_id),
+            )
+            return
+
+        # ৩) আগে টাইটেল দেওয়া হয়েছিল, এখন লিংক পাঠিয়েছে
+        if pend_st and pend_st.get("type") == "need_urls" and urls:
+            p_titles: list[str] = list(pend_st.get("titles") or [])
+            p_meta = dict(pend_st.get("meta_overrides") or {})
+            ov_new, inline_items, only_u, _ = _parse_learnix_items_from_text(msg_text)
+            if ov_new:
+                preset = _get_learnix_preset(chat_id)
+                preset.update(ov_new)
+                _persist_learnix_config()
+                p_meta.update(ov_new)
+            if inline_items and all(it.get("title") for it in inline_items):
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                await _start_learnix_submission(context, chat_id, inline_items, meta_overrides=p_meta, source_message_id=input_msg_id)
+                return
+            cand_u = only_u or [it["url"] for it in inline_items]
+            if len(cand_u) == len(p_titles):
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                items_ready = [{"url": u_i, "title": t_i} for u_i, t_i in zip(cand_u, p_titles)]
+                await _start_learnix_submission(context, chat_id, items_ready, meta_overrides=p_meta, source_message_id=input_msg_id)
+                return
+            if len(p_titles) == 1 and len(cand_u) > 1:
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                base_t = p_titles[0]
+                items_ready = [{"url": u_i, "title": f"{base_t} Part {idx_i}"} for idx_i, u_i in enumerate(cand_u, start=1)]
+                await _start_learnix_submission(context, chat_id, items_ready, meta_overrides=p_meta, source_message_id=input_msg_id)
+                return
+
+        # ৪) API Course মোড চালু থাকা অবস্থায় যেকোনো Single বা Bulk ইনপুট প্রসেসিং
+        if chat_id in API_COURSE_ACTIVE_CHATS:
+            ov_meta, paired_items, unmatched_urls, unmatched_titles = _parse_learnix_items_from_text(msg_text)
+            if ov_meta:
+                preset = _get_learnix_preset(chat_id)
+                preset.update(ov_meta)
+                _persist_learnix_config()
+
+            if paired_items:
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                await _start_learnix_submission(
+                    context,
+                    chat_id,
+                    paired_items,
+                    meta_overrides=ov_meta,
+                    source_message_id=input_msg_id,
+                )
+                return
+
+            if unmatched_urls:
+                API_COURSE_PENDING_STATE[chat_id] = {
+                    "type": "need_titles",
+                    "urls": unmatched_urls,
+                    "meta_overrides": ov_meta,
+                    "source_message_id": input_msg_id,
+                    "ts": time.time(),
+                }
+                cnt_u = len(unmatched_urls)
+                if cnt_u == 1:
+                    ask_txt = (
+                        f"🎓 <b>লিংক পাওয়া গেছে!</b>\n"
+                        f"🔗 <code>{html.escape(_url_short_preview(unmatched_urls[0]))}</code>\n\n"
+                        f"✍️ এখন এই ভিডিওটির <b>Title (টাইটেল)</b> লিখে পাঠান 👇\n"
+                        f"<i>(টাইটেল পাঠালেই অটো ≤1080p ভিডিও + থাম্বনেইল ডাউনলোড হয়ে সরাসরি Learnix-এ আপলোড শুরু হবে)</i>"
+                    )
+                    auto_lbl = "⚡ অটো ভিডিও টাইটেলে এখনই আপলোড করুন"
+                else:
+                    ask_txt = (
+                        f"🎓 <b>মোট {cnt_u}টি বাল্ক লিংক পাওয়া গেছে!</b>\n\n"
+                        f"✍️ এখন প্রতি লাইনে ১টি করে মোট <b>{cnt_u}টি Title (টাইটেল)</b> পাঠান 👇\n"
+                        f"<i>(অথবা ১ লাইনের কমন টাইটেল দিলে অটো Part 1..{cnt_u} বসে যাবে)</i>"
+                    )
+                    auto_lbl = f"⚡ সব ({cnt_u}টি) অটো টাইটেলে আপলোড করুন"
+                await context.bot.send_message(
+                    chat_id,
+                    ask_txt,
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(
+                        [
+                            [InlineKeyboardButton(auto_lbl, callback_data="lxauto|pending")],
+                            [InlineKeyboardButton("⚙️ কোর্স ইনফো সেটিংস", callback_data="lxcfg|menu")],
+                            [InlineKeyboardButton("❌ বাতিল করুন", callback_data="lxpendcancel")],
+                        ]
+                    ),
+                    reply_parameters=_reply_params(input_msg_id),
+                )
+                return
+
+            if unmatched_titles:
+                API_COURSE_PENDING_STATE[chat_id] = {
+                    "type": "need_urls",
+                    "titles": unmatched_titles,
+                    "meta_overrides": ov_meta,
+                    "source_message_id": input_msg_id,
+                    "ts": time.time(),
+                }
+                cnt_t = len(unmatched_titles)
+                preview_t = "\n".join(f"• <code>{html.escape(t[:70])}</code>" for t in unmatched_titles[:5])
+                if cnt_t > 5:
+                    preview_t += f"\n<i>...আরও {cnt_t - 5}টি</i>"
+                await context.bot.send_message(
+                    chat_id,
+                    f"📝 <b>{cnt_t}টি টাইটেল সেভ হয়েছে:</b>\n{preview_t}\n\n"
+                    f"🔗 এখন ভিডিও লিংকটি (বা {cnt_t}টি লিংক) পাঠান 👇",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ বাতিল করুন", callback_data="lxpendcancel")]]),
+                    reply_parameters=_reply_params(input_msg_id),
+                )
+                return
+
+            if ov_meta:
+                await context.bot.send_message(
+                    chat_id,
+                    "✅ <b>কোর্স ইনফো প্রিসেট আপডেট হয়েছে!</b>\n\n" + _format_learnix_preset_summary_html(chat_id),
+                    parse_mode="HTML",
+                    reply_markup=_learnix_panel_inline_kb(chat_id),
+                    reply_parameters=_reply_params(input_msg_id),
+                )
+                return
+
     if not urls:
         await context.bot.send_message(
             chat_id,
             "দয়া করে একটি সঠিক ভিডিও লিংক পাঠান। (ফিচার তালিকা: /help)",
+            reply_markup=_main_reply_kb(chat_id, user),
             reply_parameters=_reply_params(input_msg_id),
         )
         return
@@ -6439,8 +7737,10 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 InlineKeyboardButton("🔇 সব সাউন্ড ছাড়া", callback_data=f"bulk|novoice|best|{batch_id}"),
             ],
             [InlineKeyboardButton("📋 প্রতিটি লিংকের আলাদা মেনু দেখান", callback_data=f"bulksplit|{batch_id}")],
-            [InlineKeyboardButton("❌ বাতিল করুন (Cancel)", callback_data="cancelmenu")],
         ]
+        if _is_owner_user(user):
+            bulk_kb.append([InlineKeyboardButton(f"🎓 সব API Course-এ আপলোড (≤1080p — {count}টি)", callback_data=f"lxbulk|{batch_id}")])
+        bulk_kb.append([InlineKeyboardButton("❌ বাতিল করুন (Cancel)", callback_data="cancelmenu")])
         await context.bot.send_message(
             chat_id,
             f"📦 <b>মোট {count}টি ভিডিও লিংক পাওয়া গেছে!</b>\n"
@@ -6461,17 +7761,18 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     )
 
 
-def _single_download_menu_kb(short_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton("⚡ অটো ম্যাক্স HD (<2GB সিঙ্গেল ফাইল)", callback_data=f"dl|video|best|{short_id}")],
-            [InlineKeyboardButton("🎬 রেজুলেশন পছন্দ করুন (Quality)", callback_data=f"menu|{short_id}")],
-            [InlineKeyboardButton("🎵 শুধু অডিও (MP3)", callback_data=f"dl|audio|best|{short_id}")],
-            [InlineKeyboardButton("🔇 সাউন্ড ছাড়া ভিডিও", callback_data=f"dl|novoice|best|{short_id}")],
-            [InlineKeyboardButton("🖼️ থাম্বনেইল ডাউনলোড", callback_data=f"thumb|{short_id}")],
-            [InlineKeyboardButton("❌ বাতিল করুন (Cancel)", callback_data="cancelmenu")],
-        ]
-    )
+def _single_download_menu_kb(short_id: str, include_api_course: bool = True) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton("⚡ অটো ম্যাক্স HD (<2GB সিঙ্গেল ফাইল)", callback_data=f"dl|video|best|{short_id}")],
+        [InlineKeyboardButton("🎬 রেজুলেশন পছন্দ করুন (Quality)", callback_data=f"menu|{short_id}")],
+        [InlineKeyboardButton("🎵 শুধু অডিও (MP3)", callback_data=f"dl|audio|best|{short_id}")],
+        [InlineKeyboardButton("🔇 সাউন্ড ছাড়া ভিডিও", callback_data=f"dl|novoice|best|{short_id}")],
+        [InlineKeyboardButton("🖼️ থাম্বনেইল ডাউনলোড", callback_data=f"thumb|{short_id}")],
+    ]
+    if include_api_course:
+        rows.append([InlineKeyboardButton("🎓 API Course আপলোড (≤1080p)", callback_data=f"lxsingle|{short_id}")])
+    rows.append([InlineKeyboardButton("❌ বাতিল করুন (Cancel)", callback_data="cancelmenu")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def _send_single_link_menu(
@@ -6523,10 +7824,11 @@ async def _send_single_link_menu(
             return
 
     prompt = f"{prefix_label}কী ধরনের ডাউনলোড চান বেছে নিন 👇"
+    is_owner_chat = (not OWNER_ID) or (str(chat_id) == str(OWNER_ID))
     await context.bot.send_message(
         chat_id,
         prompt,
-        reply_markup=_single_download_menu_kb(short_id),
+        reply_markup=_single_download_menu_kb(short_id, include_api_course=is_owner_chat),
         reply_parameters=_reply_params(source_message_id),
     )
 
@@ -6787,6 +8089,7 @@ class DownloadJob:
     source_message_id: Optional[int] = None
     file_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     title: Optional[str] = None
+    learnix_meta: Optional[dict] = None
     created_at: float = field(default_factory=time.time)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     running_task: Optional[asyncio.Task] = None
@@ -6795,7 +8098,7 @@ class DownloadJob:
         return self.cancel_event.is_set()
 
     def to_persist_dict(self) -> dict:
-        return {
+        d = {
             "job_id": self.job_id,
             "file_id": self.file_id,
             "chat_id": self.chat_id,
@@ -6807,6 +8110,9 @@ class DownloadJob:
             "item_tag": self.item_tag,
             "title": self.title,
         }
+        if self.learnix_meta:
+            d["learnix_meta"] = self.learnix_meta
+        return d
 
 
 JOBS_BY_ID: dict[str, DownloadJob] = {}
@@ -6982,6 +8288,7 @@ async def _enqueue_download_job(
     file_id: Optional[str] = None,
     title: Optional[str] = None,
     quiet_enqueue_edit: bool = False,
+    learnix_meta: Optional[dict] = None,
 ) -> DownloadJob:
     _ensure_queue_worker_started()
     jid = job_id or uuid.uuid4().hex[:8]
@@ -6998,6 +8305,7 @@ async def _enqueue_download_job(
         source_message_id=source_message_id,
         file_id=fid,
         title=title,
+        learnix_meta=learnix_meta,
     )
     FAILED_RESUMABLE_JOBS.pop(jid, None)
     JOBS_BY_ID[jid] = job
@@ -7288,6 +8596,238 @@ async def _enqueue_bulk_batch(
         )
 
 
+async def _start_learnix_submission(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    raw_items: list[dict],
+    meta_overrides: Optional[dict[str, str]] = None,
+    source_message_id: Optional[int] = None,
+    header_message_id: Optional[int] = None,
+    skip_duplicate_check: bool = False,
+) -> None:
+    """সিঙ্গেল বা বাল্ক API Course আইটেম (URL + Title + প্রিসেট মেটাডাটা) ৫-স্লট কিউতে যুক্ত করে।"""
+    if not raw_items:
+        return
+    preset = dict(_get_learnix_preset(chat_id))
+    if meta_overrides:
+        preset.update(meta_overrides)
+
+    base_lec_str = _bn_to_en_digits(str(preset.get("lectureNumber") or "1")).strip()
+    base_lec_int = int(base_lec_str) if base_lec_str.isdigit() else None
+
+    prepared: list[dict] = []
+    total = len(raw_items)
+    for idx, it in enumerate(raw_items):
+        item_meta = dict(preset)
+        if isinstance(it.get("meta"), dict):
+            item_meta.update(it["meta"])
+        t_str = str(it.get("title") or item_meta.get("title") or "").strip()
+        if t_str:
+            item_meta["title"] = t_str
+            # যদি আলাদাভাবে এই ব্যাচে topic ওভাররাইড না দেওয়া থাকে এবং মাল্টি-লেকচার হয়, প্রতিটির টাইটেল/প্রিসেট টপিক বজায় রাখা
+        if total > 1 and base_lec_int is not None and "lecture" not in it:
+            item_meta["lectureNumber"] = str(base_lec_int + idx)
+        prepared.append(
+            {
+                "url": str(it["url"]),
+                "title": t_str or None,
+                "meta": item_meta,
+            }
+        )
+
+    loop = asyncio.get_running_loop()
+
+    # সিঙ্গেল আইটেম হলে সরাসরি ১টি স্ট্যাটাস কার্ড তৈরি করে কিউতে দেওয়া
+    if len(prepared) == 1:
+        one = prepared[0]
+        raw_u, ref_u = _unpack_stored_url(one["url"])
+        canon_u = await loop.run_in_executor(None, _resolve_share_url, raw_u)
+        stored_u = f"{canon_u}\n{ref_u}" if ref_u else canon_u
+        one["url"] = stored_u
+
+        if not skip_duplicate_check:
+            prev = _lookup_previous_download(chat_id, stored_u, mode="learnix")
+            if prev is not None:
+                dup_key = _put_learnix_items_cache([one], source_message_id=source_message_id)
+                prev_t = (prev.get("title") or one.get("title") or "").strip()
+                t_line = f"🎬 <i>{html.escape(prev_t)}</i>\n" if prev_t else ""
+                dup_msg = (
+                    f"⚠️ <b>এই ভিডিওটি আগেও API Course-এ আপলোড করা হয়েছে!</b>\n"
+                    f"{t_line}"
+                    f"🔗 <code>{html.escape(_url_short_preview(stored_u))}</code>\n\n"
+                    f"আপনি কি এটি আবার API Course-এ আপলোড করতে চান নাকি বাতিল করবেন? 👇"
+                )
+                dup_kb = InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("🔄 আবার API Course-এ আপলোড করুন", callback_data=f"lxredl|{dup_key}")],
+                        [InlineKeyboardButton("❌ বাতিল করুন (Cancel)", callback_data="cancelmenu")],
+                    ]
+                )
+                if header_message_id:
+                    await context.bot.edit_message_text(chat_id=chat_id, message_id=header_message_id, text=dup_msg, parse_mode="HTML", reply_markup=dup_kb)
+                else:
+                    await context.bot.send_message(chat_id, dup_msg, parse_mode="HTML", reply_markup=dup_kb, reply_parameters=_reply_params(source_message_id))
+                return
+
+        if _free_queue_slots() <= 0:
+            rem_k = _put_learnix_items_cache([one], source_message_id=source_message_id)
+            full_txt = (
+                f"⏸️ <b>{_queue_full_alert_text()}</b>\n"
+                f"🎬 <code>{html.escape(str(one.get('title') or 'Auto Title'))}</code>"
+            )
+            full_kb = InlineKeyboardMarkup([[InlineKeyboardButton("➕ স্লট খালি হলে কিউ করুন", callback_data=f"lxbatch|{rem_k}")]])
+            if header_message_id:
+                await context.bot.edit_message_text(chat_id=chat_id, message_id=header_message_id, text=full_txt, parse_mode="HTML", reply_markup=full_kb)
+            else:
+                await context.bot.send_message(chat_id, full_txt, parse_mode="HTML", reply_markup=full_kb, reply_parameters=_reply_params(source_message_id))
+            return
+
+        t_disp = one.get("title") or "Auto Video Title"
+        if header_message_id:
+            status_mid = header_message_id
+        else:
+            st_msg = await context.bot.send_message(
+                chat_id,
+                f"🎓 API Course কিউ প্রস্তুত হচ্ছে...\n🎬 {t_disp}\n🔗 {_url_short_preview(stored_u)}",
+                reply_parameters=_reply_params(source_message_id),
+            )
+            status_mid = st_msg.message_id
+
+        await _enqueue_download_job(
+            context,
+            chat_id,
+            status_mid,
+            stored_u,
+            "learnix",
+            "1080",
+            source_message_id=source_message_id,
+            title=one.get("title"),
+            learnix_meta=one["meta"],
+        )
+        return
+
+    # বাল্ক আইটেম (>=2) প্রসেসিং
+    cancel_all_row = [InlineKeyboardButton("🚫 সব কিউ বাতিল করুন (Cancel All)", callback_data="cancelall")]
+    if header_message_id is None:
+        hdr_msg = await context.bot.send_message(
+            chat_id,
+            f"🎓 <b>মোট {total}টি লেকচার API Course কিউতে যুক্ত হচ্ছে (≤1080p + Thumbnail)...</b>",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([cancel_all_row]),
+            reply_parameters=_reply_params(source_message_id),
+        )
+        header_message_id = hdr_msg.message_id
+    else:
+        with contextlib.suppress(TelegramError):
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=header_message_id,
+                text=f"🎓 <b>মোট {total}টি লেকচার API Course কিউতে যুক্ত হচ্ছে (≤1080p + Thumbnail)...</b>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup([cancel_all_row]),
+            )
+
+    enqueued = 0
+    dup_prompted = 0
+    deferred_items: list[dict] = []
+
+    for idx, one in enumerate(prepared, start=1):
+        if _free_queue_slots() <= 0:
+            deferred_items.extend(prepared[idx - 1 :])
+            break
+        raw_u, ref_u = _unpack_stored_url(one["url"])
+        canon_u = await loop.run_in_executor(None, _resolve_share_url, raw_u)
+        stored_u = f"{canon_u}\n{ref_u}" if ref_u else canon_u
+        one["url"] = stored_u
+        tag = f"[{idx}/{total}] "
+
+        if not skip_duplicate_check:
+            prev = _lookup_previous_download(chat_id, stored_u, mode="learnix")
+            if prev is not None:
+                dup_k = _put_learnix_items_cache([one], source_message_id=source_message_id)
+                prev_t = (one.get("title") or prev.get("title") or "").strip()
+                t_line = f"🎬 <i>{html.escape(prev_t)}</i>\n" if prev_t else ""
+                dup_txt = (
+                    f"⚠️ <b>{html.escape(tag)}এই লেকচারটি আগেও API Course-এ আপলোড হয়েছে!</b>\n"
+                    f"{t_line}"
+                    f"🔗 <code>{html.escape(_url_short_preview(stored_u))}</code>"
+                )
+                dup_kb = InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("🔄 আবার API Course-এ আপলোড করুন", callback_data=f"lxredl|{dup_k}")],
+                        [InlineKeyboardButton("❌ বাতিল করুন", callback_data="cancelmenu")],
+                    ]
+                )
+                with contextlib.suppress(TelegramError):
+                    await context.bot.send_message(chat_id, dup_txt, parse_mode="HTML", reply_markup=dup_kb, reply_parameters=_reply_params(source_message_id))
+                dup_prompted += 1
+                if idx < total:
+                    await asyncio.sleep(0.20)
+                continue
+
+        if _free_queue_slots() <= 0:
+            deferred_items.extend(prepared[idx - 1 :])
+            break
+
+        t_disp = one.get("title") or "Auto Video Title"
+        try:
+            card_msg = await context.bot.send_message(
+                chat_id,
+                f"⏳ {tag}API Course কিউ প্রস্তুত হচ্ছে...\n🎬 {t_disp}\n🔗 {_url_short_preview(stored_u)}",
+                reply_parameters=_reply_params(source_message_id),
+            )
+        except RetryAfter as ra_e:
+            await asyncio.sleep(float(getattr(ra_e, "retry_after", 3)) + 1)
+            card_msg = await context.bot.send_message(
+                chat_id,
+                f"⏳ {tag}API Course কিউ প্রস্তুত হচ্ছে...\n🎬 {t_disp}\n🔗 {_url_short_preview(stored_u)}",
+                reply_parameters=_reply_params(source_message_id),
+            )
+
+        await _enqueue_download_job(
+            context,
+            chat_id,
+            card_msg.message_id,
+            stored_u,
+            "learnix",
+            "1080",
+            item_tag=tag,
+            source_message_id=source_message_id,
+            title=one.get("title"),
+            learnix_meta=one["meta"],
+        )
+        enqueued += 1
+        if idx < total:
+            await asyncio.sleep(0.20)
+
+    extra_dup = f"\n⚠️ <i>{dup_prompted}টি পূর্ব-আপলোডকৃত লেকচারের জন্য নিচে Re-Upload বাটন দেওয়া হয়েছে।</i>" if dup_prompted else ""
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    deferred_note = ""
+    if deferred_items:
+        rem_k = _put_learnix_items_cache(deferred_items, source_message_id=source_message_id)
+        deferred_note = (
+            f"\n⏸️ <b>কিউ স্লট সীমা ({MAX_QUEUE_SLOTS}/{MAX_QUEUE_SLOTS} পূর্ণ):</b> বাকি "
+            f"<b>{len(deferred_items)}টি</b> লেকচার অপেক্ষায় রাখা হয়েছে। একটি শেষ হলে নিচের বাটনে চাপলেই বাকিগুলো যুক্ত হবে!"
+        )
+        kb_rows.append([InlineKeyboardButton(f"➕ বাকি {len(deferred_items)}টি API Course কিউ করুন", callback_data=f"lxbatch|{rem_k}")])
+    if enqueued > 0:
+        kb_rows.append(cancel_all_row)
+
+    used_now = _active_queue_count()
+    with contextlib.suppress(TelegramError):
+        await context.bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=header_message_id,
+            text=(
+                f"✅ <b>মোট {enqueued}টি লেকচার API Course কিউতে যুক্ত হয়েছে! (স্লট: {used_now}/{MAX_QUEUE_SLOTS})</b>"
+                f"{extra_dup}{deferred_note}\n"
+                "একের পর এক ≤1080p ডাউনলোড + থাম্বনেইলসহ সরাসরি Learnix সার্ভারে আপলোড হবে।"
+            ),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None,
+        )
+
+
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     data = query.data or ""
@@ -7332,8 +8872,247 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             job_id=fjob.job_id,
             file_id=fjob.file_id,
             title=fjob.title,
+            learnix_meta=fjob.learnix_meta,
         )
         return
+
+    # 🎓 Learnix API Course ইনলাইন কলব্যাক হ্যান্ডলারস
+    if data.startswith(("lxmode|", "lxcfg|", "lxsingle|", "lxbulk|", "lxauto|", "lxpendcancel", "lxbatch|", "lxredl|")):
+        if not _is_owner_user(update.effective_user):
+            await query.answer("এই ফিচারটি কেবল বট ওনারের জন্য নির্ধারিত।", show_alert=True)
+            return
+        chat_id = query.message.chat_id
+
+        if data == "lxpendcancel":
+            API_COURSE_PENDING_STATE.pop(chat_id, None)
+            await query.answer("বাতিল করা হয়েছে")
+            with contextlib.suppress(TelegramError):
+                await query.message.delete()
+            return
+
+        if data.startswith("lxmode|"):
+            _, m_act = data.split("|", 1)
+            if m_act == "on":
+                API_COURSE_ACTIVE_CHATS.add(chat_id)
+                _persist_learnix_config()
+                await query.answer("🎓 API Course মোড চালু হয়েছে!")
+                with contextlib.suppress(TelegramError):
+                    await query.edit_message_text(
+                        _format_learnix_preset_summary_html(chat_id),
+                        parse_mode="HTML",
+                        reply_markup=_learnix_panel_inline_kb(chat_id),
+                    )
+                with contextlib.suppress(TelegramError):
+                    await context.bot.send_message(
+                        chat_id,
+                        "✅ নিচের কিবোর্ডে API Course শর্টকাট সক্রিয় করা হয়েছে। এখন সিঙ্গেল বা বাল্ক লিংক ও টাইটেল পাঠান 👇",
+                        reply_markup=_main_reply_kb(chat_id, update.effective_user),
+                    )
+            else:
+                API_COURSE_ACTIVE_CHATS.discard(chat_id)
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                _persist_learnix_config()
+                await query.answer("API Course মোড বন্ধ করা হয়েছে")
+                with contextlib.suppress(TelegramError):
+                    await query.edit_message_text(
+                        "✅ <b>API Course মোড বন্ধ করা হয়েছে।</b>\nএখন লিংক পাঠালে সাধারণ টেলিগ্রাম ডাউনলোডার মেনু আসবে।",
+                        parse_mode="HTML",
+                        reply_markup=_learnix_panel_inline_kb(chat_id),
+                    )
+                with contextlib.suppress(TelegramError):
+                    await context.bot.send_message(
+                        chat_id,
+                        "সাধারণ টেলিগ্রাম ডাউনলোডার মোড সচল।",
+                        reply_markup=_main_reply_kb(chat_id, update.effective_user),
+                    )
+            return
+
+        if data.startswith("lxcfg|"):
+            parts_c = data.split("|")
+            sub_act = parts_c[1] if len(parts_c) > 1 else "menu"
+            if sub_act == "menu":
+                await query.answer()
+                await query.edit_message_text(
+                    _format_learnix_preset_summary_html(chat_id) + "\n\n👇 <b>যে ফিল্ডটি পরিবর্তন করতে চান সেটিতে ট্যাপ করুন:</b>",
+                    parse_mode="HTML",
+                    reply_markup=_learnix_settings_inline_kb(chat_id),
+                )
+            elif sub_act == "back":
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                await query.answer()
+                await query.edit_message_text(
+                    _format_learnix_preset_summary_html(chat_id),
+                    parse_mode="HTML",
+                    reply_markup=_learnix_panel_inline_kb(chat_id),
+                )
+            elif sub_act == "toggle_dl":
+                p = _get_learnix_preset(chat_id)
+                cur_b = str(p.get("allowDownload", "true")).lower() in ("true", "1", "yes")
+                p["allowDownload"] = "false" if cur_b else "true"
+                _persist_learnix_config()
+                await query.answer(f"allowDownload = {p['allowDownload']}")
+                await query.edit_message_text(
+                    _format_learnix_preset_summary_html(chat_id) + "\n\n👇 <b>যে ফিল্ডটি পরিবর্তন করতে চান সেটিতে ট্যাপ করুন:</b>",
+                    parse_mode="HTML",
+                    reply_markup=_learnix_settings_inline_kb(chat_id),
+                )
+            elif sub_act == "reset":
+                LEARNIX_CHAT_PRESETS[chat_id] = dict(DEFAULT_LEARNIX_PRESET)
+                API_COURSE_PENDING_STATE.pop(chat_id, None)
+                _persist_learnix_config()
+                await query.answer("ডিফল্ট প্রিসেট রিসেট হয়েছে!")
+                await query.edit_message_text(
+                    _format_learnix_preset_summary_html(chat_id),
+                    parse_mode="HTML",
+                    reply_markup=_learnix_settings_inline_kb(chat_id),
+                )
+            elif sub_act == "set" and len(parts_c) >= 3:
+                fkey = parts_c[2]
+                cur_v = _get_learnix_preset(chat_id).get(fkey, "")
+                API_COURSE_PENDING_STATE[chat_id] = {"type": "edit_field", "field": fkey, "ts": time.time()}
+                await query.answer(f"{fkey} এর নতুন মান লিখুন")
+                await query.edit_message_text(
+                    f"✏️ <b>{html.escape(fkey)}</b> পরিবর্তন করুন:\n"
+                    f"বর্তমান মান: <code>{html.escape(str(cur_v))}</code>\n\n"
+                    f"👇 এখন চ্যাটে নতুন মানটি লিখে পাঠান:",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 বাতিল করে ফিরে যান", callback_data="lxcfg|menu")]]),
+                )
+            return
+
+        if data.startswith("lxsingle|"):
+            _, short_id = data.split("|", 1)
+            entry = await _resolve_link_entry_or_recover(query, short_id)
+            if not entry:
+                await query.answer("লিংকের মেয়াদ শেষ হয়ে গেছে", show_alert=True)
+                await query.edit_message_text("লিংকের মেয়াদ শেষ হয়ে গেছে, নতুন করে লিংক পাঠান।")
+                return
+            src_mid = entry.source_message_id or getattr(getattr(query.message, "reply_to_message", None), "message_id", None)
+            API_COURSE_PENDING_STATE[chat_id] = {
+                "type": "need_titles",
+                "urls": [entry.url],
+                "meta_overrides": {},
+                "source_message_id": src_mid,
+                "ts": time.time(),
+            }
+            await query.answer("✍️ ভিডিওর টাইটেল লিখুন")
+            await query.edit_message_text(
+                f"🎓 <b>API Course আপলোড (≤1080p + Thumbnail)</b>\n"
+                f"🔗 <code>{html.escape(_url_short_preview(entry.url))}</code>\n\n"
+                f"✍️ এখন এই ভিডিওটির <b>Title (টাইটেল)</b> লিখে চ্যাটে পাঠান 👇",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("⚡ অটো ভিডিও টাইটেলে এখনই আপলোড করুন", callback_data="lxauto|pending")],
+                        [InlineKeyboardButton("⚙️ কোর্স ইনফো সেটিংস", callback_data="lxcfg|menu")],
+                        [InlineKeyboardButton("❌ বাতিল করুন", callback_data="lxpendcancel")],
+                    ]
+                ),
+            )
+            return
+
+        if data.startswith("lxbulk|"):
+            _, batch_id = data.split("|", 1)
+            b_entry = _resolve_batch_entry_or_recover(query, batch_id)
+            if not b_entry:
+                await query.answer("লিংক তালিকার মেয়াদ শেষ হয়ে গেছে", show_alert=True)
+                await query.edit_message_text("লিংক তালিকার মেয়াদ শেষ হয়ে গেছে, নতুন করে লিংক পাঠান।")
+                return
+            src_mid = b_entry.source_message_id or getattr(getattr(query.message, "reply_to_message", None), "message_id", None)
+            b_urls = _coalesce_manifest_referer_urls(list(b_entry.urls))
+            cnt_b = len(b_urls)
+            API_COURSE_PENDING_STATE[chat_id] = {
+                "type": "need_titles",
+                "urls": b_urls,
+                "meta_overrides": {},
+                "source_message_id": src_mid,
+                "ts": time.time(),
+            }
+            await query.answer(f"✍️ {cnt_b}টি টাইটেল পাঠান")
+            await query.edit_message_text(
+                f"🎓 <b>বাল্ক API Course আপলোড ({cnt_b}টি ভিডিও • ≤1080p + Thumbnail)</b>\n\n"
+                f"✍️ এখন প্রতি লাইনে ১টি করে মোট <b>{cnt_b}টি Title (টাইটেল)</b> চ্যাটে পাঠান 👇\n"
+                f"<i>(অথবা ১ লাইনের কমন টাইটেল দিলে অটো Part 1..{cnt_b} বসে যাবে)</i>",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton(f"⚡ সব ({cnt_b}টি) অটো টাইটেলে আপলোড করুন", callback_data="lxauto|pending")],
+                        [InlineKeyboardButton("⚙️ কোর্স ইনফো সেটিংস", callback_data="lxcfg|menu")],
+                        [InlineKeyboardButton("❌ বাতিল করুন", callback_data="lxpendcancel")],
+                    ]
+                ),
+            )
+            return
+
+        if data == "lxauto|pending":
+            pend = API_COURSE_PENDING_STATE.pop(chat_id, None)
+            if not pend or not pend.get("urls"):
+                await query.answer("অপেক্ষমাণ লিংক পাওয়া যায়নি, আবার লিংক পাঠান।", show_alert=True)
+                return
+            if _free_queue_slots() <= 0:
+                API_COURSE_PENDING_STATE[chat_id] = pend
+                await query.answer(_queue_full_alert_text(), show_alert=True)
+                return
+            await query.answer("⚡ অটো টাইটেলে কিউতে যুক্ত হচ্ছে!")
+            items_auto = [{"url": u_a, "title": None} for u_a in pend["urls"]]
+            asyncio.create_task(
+                _start_learnix_submission(
+                    context,
+                    chat_id,
+                    items_auto,
+                    meta_overrides=pend.get("meta_overrides"),
+                    source_message_id=pend.get("source_message_id"),
+                    header_message_id=query.message.message_id,
+                )
+            )
+            return
+
+        if data.startswith("lxbatch|"):
+            if _free_queue_slots() <= 0:
+                await query.answer(_queue_full_alert_text(), show_alert=True)
+                return
+            _, b_key = data.split("|", 1)
+            cached_b = _get_learnix_items_cache(b_key)
+            if not cached_b:
+                await query.answer("তালিকার মেয়াদ শেষ হয়ে গেছে, আবার লিংক পাঠান।", show_alert=True)
+                return
+            LEARNIX_ITEM_CACHE.pop(b_key, None)
+            items_b, src_mid_b = cached_b
+            await query.answer("⚡ বাকি লেকচার কিউতে যুক্ত হচ্ছে!")
+            asyncio.create_task(
+                _start_learnix_submission(
+                    context,
+                    chat_id,
+                    items_b,
+                    source_message_id=src_mid_b,
+                    header_message_id=query.message.message_id,
+                )
+            )
+            return
+
+        if data.startswith("lxredl|"):
+            if _free_queue_slots() <= 0:
+                await query.answer(_queue_full_alert_text(), show_alert=True)
+                return
+            _, r_key = data.split("|", 1)
+            cached_r = _get_learnix_items_cache(r_key)
+            if not cached_r:
+                await query.answer("লিংকের মেয়াদ শেষ হয়ে গেছে, আবার পাঠান।", show_alert=True)
+                return
+            LEARNIX_ITEM_CACHE.pop(r_key, None)
+            items_r, src_mid_r = cached_r
+            await query.answer("🔄 আবার API Course কিউতে যুক্ত হচ্ছে!")
+            asyncio.create_task(
+                _start_learnix_submission(
+                    context,
+                    chat_id,
+                    items_r,
+                    source_message_id=src_mid_r,
+                    header_message_id=query.message.message_id,
+                    skip_duplicate_check=True,
+                )
+            )
+            return
 
     if data == "cancelall":
         chat_id = query.message.chat_id
@@ -7355,9 +9134,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.edit_message_text("লিংকের মেয়াদ শেষ হয়ে গেছে, নতুন করে লিংক পাঠান।")
             return
         await query.answer("🔄 পুনরায় ডাউনলোড মেনু খোলা হয়েছে")
+        is_owner_chat = (not OWNER_ID) or (str(query.message.chat_id) == str(OWNER_ID))
         await query.edit_message_text(
             "🔄 কী ধরনের ডাউনলোড চান বেছে নিন 👇",
-            reply_markup=_single_download_menu_kb(short_id),
+            reply_markup=_single_download_menu_kb(short_id, include_api_course=is_owner_chat),
         )
         return
 
@@ -7501,6 +9281,26 @@ async def _execute_job_safe(job: DownloadJob) -> None:
                 text=f"🚫 {job.item_tag}ডাউনলোড বাতিল করা হয়েছে।",
                 reply_markup=None,
             )
+    except LearnixAPIError as lx_err:
+        logger.warning("Learnix API non-retryable error for job %s: %s", job.job_id, lx_err)
+        PROTECTED_FILE_IDS.discard(job.file_id)
+        for leftover in DOWNLOAD_DIR.glob(f"{job.file_id}*"):
+            with contextlib.suppress(OSError):
+                if leftover.is_dir():
+                    shutil.rmtree(leftover, ignore_errors=True)
+                else:
+                    leftover.unlink(missing_ok=True)
+        with contextlib.suppress(TelegramError):
+            await job.context.bot.edit_message_text(
+                chat_id=job.chat_id,
+                message_id=job.status_message_id,
+                text=(
+                    f"❌ <b>{html.escape(job.item_tag)}Learnix API আপলোড প্রত্যাখ্যাত হয়েছে!</b>\n"
+                    f"<code>{html.escape(str(lx_err)[:420])}</code>"
+                ),
+                parse_mode="HTML",
+                reply_markup=None,
+            )
     except Exception as e:
         logger.exception("process_download এ অপ্রত্যাশিত সমস্যা (রিজিউম স্টেট সংরক্ষিত): %s", e)
         job.created_at = time.time()
@@ -7559,16 +9359,30 @@ async def process_download(
     file_id = job.file_id if job else uuid.uuid4().hex[:8]
     ACTIVE_FILE_IDS.add(file_id)
     cleanup_all_on_exit = False
+    is_learnix_mode = mode == "learnix"
+    lx_thumb_path: Optional[Path] = None
+    lx_info_hint: Optional[dict] = None
     try:
         loop = asyncio.get_running_loop()
         existing_ready = [
             f
             for f in DOWNLOAD_DIR.glob(f"{file_id}.*")
-            if f.suffix.lower() not in (".part", ".ytdl", ".temp", ".json", ".tmp", ".jpg")
+            if f.suffix.lower() not in (".part", ".ytdl", ".temp", ".json", ".tmp", ".jpg", ".bin")
             and not f.name.endswith(".ulckpt.json")
+            and not f.name.startswith(f"{file_id}_lxthumb")
             and ".frag" not in f.name
             and f.stat().st_size > 0
         ]
+
+        if is_learnix_mode:
+            existing_th = DOWNLOAD_DIR / f"{file_id}_lxthumb.jpg"
+            if existing_th.exists() and existing_th.stat().st_size > 200:
+                lx_thumb_path = existing_th
+            else:
+                with contextlib.suppress(Exception):
+                    lx_thumb_path, lx_info_hint = await loop.run_in_executor(
+                        None, _download_learnix_thumbnail_sync, url, file_id, None
+                    )
 
         if existing_ready:
             title = (job.title if (job and job.title) else existing_ready[0].stem)
@@ -7587,29 +9401,33 @@ async def process_download(
                     )
         else:
             if _chat_flood_remaining(chat_id) <= 0:
+                dl_hdr = "🎓 " if is_learnix_mode else "⬇️ "
+                custom_t_note = f"\n🎬 {job.title}" if (is_learnix_mode and job and job.title) else ""
                 with contextlib.suppress(TelegramError):
                     await context.bot.edit_message_text(
                         chat_id=chat_id,
                         message_id=status_message_id,
-                        text=f"⬇️ {tag}ডাউনলোড শুরু হচ্ছে...\n🔗 {_url_short_preview(url)}",
+                        text=f"{dl_hdr}{tag}ডাউনলোড শুরু হচ্ছে...{custom_t_note}\n🔗 {_url_short_preview(url)}",
                         reply_markup=cancel_markup,
                     )
 
             ydl_opts = {"outtmpl": str(DOWNLOAD_DIR / f"{file_id}.%(ext)s"), **_format_opts_for(mode, quality)}
+            dl_lbl = f"⬇️ {tag}API Course ডাউনলোড (≤1080p)" if is_learnix_mode else f"⬇️ {tag}ডাউনলোড"
             tracker = ProgressTracker(
                 loop,
                 context.bot,
                 chat_id,
                 status_message_id,
-                f"⬇️ {tag}ডাউনলোড",
+                dl_lbl,
                 reply_markup=cancel_markup,
                 cancel_check=cancel_check,
             )
             ydl_opts["progress_hooks"] = [_make_ytdlp_progress_hook(tracker, cancel_check=cancel_check)]
 
             try:
-                title = await loop.run_in_executor(None, _download_sync, url, ydl_opts)
-                if job is not None and title:
+                dl_title = await loop.run_in_executor(None, _download_sync, url, ydl_opts)
+                title = (job.title if (job and job.title) else dl_title)
+                if job is not None and title and not job.title:
                     job.title = title
                     _persist_queue_state()
             except (DownloadCancelledError, asyncio.CancelledError):
@@ -7665,8 +9483,9 @@ async def process_download(
         matches = [
             f
             for f in DOWNLOAD_DIR.glob(f"{file_id}.*")
-            if f.suffix.lower() not in (".part", ".ytdl", ".temp", ".json", ".tmp", ".jpg")
+            if f.suffix.lower() not in (".part", ".ytdl", ".temp", ".json", ".tmp", ".jpg", ".bin")
             and not f.name.endswith(".ulckpt.json")
+            and not f.name.startswith(f"{file_id}_lxthumb")
             and ".frag" not in f.name
         ]
         if not matches:
@@ -7678,6 +9497,31 @@ async def process_download(
             )
             return
         filepath = sorted(matches, key=lambda p: p.stat().st_size, reverse=True)[0]
+
+        if is_learnix_mode:
+            if _chat_flood_remaining(chat_id) <= 0:
+                async def _fire_lx_upload_start() -> None:
+                    with contextlib.suppress(TelegramError):
+                        await context.bot.edit_message_text(
+                            chat_id=chat_id,
+                            message_id=status_message_id,
+                            text=f"🎓 {tag}ডাউনলোড সম্পন্ন — সরাসরি Learnix API সার্ভারে আপলোড শুরু হচ্ছে...",
+                            reply_markup=cancel_markup,
+                        )
+                asyncio.create_task(_fire_lx_upload_start())
+
+            await _deliver_to_learnix(
+                context,
+                chat_id,
+                status_message_id,
+                filepath,
+                lx_thumb_path,
+                title,
+                lx_info_hint,
+                job=job,
+            )
+            cleanup_all_on_exit = True
+            return
 
         if _chat_flood_remaining(chat_id) <= 0:
             async def _fire_upload_start_status() -> None:
@@ -9775,6 +11619,7 @@ async def _startup_recovery_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                 file_id=str(item.get("file_id") or uuid.uuid4().hex[:8]),
                 title=item.get("title"),
                 quiet_enqueue_edit=(idx_p >= 2),
+                learnix_meta=item.get("learnix_meta") if isinstance(item.get("learnix_meta"), dict) else None,
             )
             restored_count += 1
         except Exception as e:
@@ -9818,6 +11663,7 @@ async def resume_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 file_id=fjob.file_id,
                 title=fjob.title,
                 quiet_enqueue_edit=(resumed_failed >= 2),
+                learnix_meta=fjob.learnix_meta,
             )
             resumed_failed += 1
 
@@ -9894,6 +11740,7 @@ def main() -> None:
     _preload_protected_file_ids_from_disk()
     _load_download_history_on_boot()
     _load_links_cache_on_boot()
+    _load_learnix_config_on_boot()
     _cleanup_stale_files(max_age_seconds=7200)  # সাম্প্রতিক রিজিউমযোগ্য ফাইল ও চেকপয়েন্ট অক্ষত রেখে ২ ঘণ্টার পুরনো অনাথ ফাইল পরিষ্কার
     _check_cookies_file()
     with contextlib.suppress(Exception):
@@ -9970,6 +11817,7 @@ def main() -> None:
         app = builder.build()
         app.add_handler(CommandHandler("start", start_cmd))
         app.add_handler(CommandHandler("help", help_cmd))
+        app.add_handler(CommandHandler("apicourse", apicourse_cmd))
         app.add_handler(CommandHandler("resume", resume_cmd))
         app.add_handler(CommandHandler("cancelall", cancelall_cmd))
         app.add_handler(CommandHandler("cookies", cookies_cmd))
