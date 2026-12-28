@@ -4544,7 +4544,7 @@ def _try_turbo_http_download(
     proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
 
     try:
-        probe_hdrs = {**hdrs, "Range": "bytes=0-0"}
+        probe_hdrs = {**hdrs, "Range": "bytes=0-1"}
         with requests.get(
             target_url, headers=probe_hdrs, cookies=cj, proxies=proxies, stream=True, timeout=12, allow_redirects=True
         ) as r_probe:
@@ -5526,10 +5526,133 @@ def _enrich_manifest_metadata(url: str, info: Optional[dict]) -> Optional[dict]:
         return info
 
 
+def _aria2c_download_stream(
+    target_url: str,
+    out_path: Path,
+    extra_headers: Optional[dict[str, str]] = None,
+    use_cookies: bool = False,
+    on_progress: Optional[Callable[[int, int, float], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    connections: int = 16,
+) -> bool:
+    """
+    C++ aria2c ১৬-কানেকশন প্যারালাল ডাউনলোডার (YouTube / HTTPS স্ট্রিমে ৫–১৫x স্পিড + রিয়েল-টাইম প্রোগ্রেস)!
+    """
+    aria2_bin = shutil.which("aria2c")
+    if not aria2_bin:
+        return False
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        aria2_bin,
+        "--no-conf",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--file-allocation=none",
+        "--continue=true",
+        f"--max-connection-per-server={connections}",
+        f"--split={connections}",
+        "--min-split-size=1M",
+        "--piece-length=2M",
+        "--max-tries=6",
+        "--retry-wait=1",
+        "--connect-timeout=10",
+        "--timeout=20",
+        "--summary-interval=1",
+        "--console-log-level=warn",
+        "--download-result=hide",
+        "-d", str(out_path.parent),
+        "-o", out_path.name,
+    ]
+    if PROXY_URL:
+        cmd += ["--all-proxy", PROXY_URL]
+    if use_cookies and ACTIVE_COOKIES_FILE and os.path.exists(ACTIVE_COOKIES_FILE):
+        cmd += ["--load-cookies", ACTIVE_COOKIES_FILE]
+
+    ua_set = False
+    if extra_headers:
+        for hk, hv in extra_headers.items():
+            if not hk or not hv:
+                continue
+            kl = hk.lower()
+            if kl in ("host", "content-length", "range", "accept-encoding", "connection"):
+                continue
+            if kl == "user-agent":
+                cmd += ["--user-agent", str(hv)]
+                ua_set = True
+            else:
+                cmd += ["--header", f"{hk}: {hv}"]
+    if not ua_set:
+        cmd += ["--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"]
+    cmd.append(target_url)
+
+    def _parse_sz_token(tok: str) -> int:
+        m = re.match(r"([\d.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)?", tok.strip(), re.IGNORECASE)
+        if not m:
+            return 0
+        val = float(m.group(1))
+        unit = (m.group(2) or "B").lower()
+        mult = {
+            "b": 1,
+            "kib": 1024,
+            "kb": 1000,
+            "mib": 1024 * 1024,
+            "mb": 1000 * 1000,
+            "gib": 1024 * 1024 * 1024,
+            "gb": 1000 * 1000 * 1000,
+        }.get(unit, 1)
+        return int(val * mult)
+
+    proc: Optional[subprocess.Popen] = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        prog_re = re.compile(r"\[#\S+\s+([\d.]+\w*)/([\d.]+\w*)\(\d+%\).*?DL:([\d.]+\w*)")
+        for line in proc.stdout:
+            if cancel_check and cancel_check():
+                proc.kill()
+                proc.wait(timeout=3)
+                out_path.unlink(missing_ok=True)
+                Path(f"{out_path}.aria2").unlink(missing_ok=True)
+                raise DownloadCancelledError("ডাউনলোড বাতিল করা হয়েছে")
+            m = prog_re.search(line)
+            if m and on_progress is not None:
+                done_b = _parse_sz_token(m.group(1))
+                tot_b = _parse_sz_token(m.group(2))
+                spd_b = float(_parse_sz_token(m.group(3)))
+                on_progress(done_b, tot_b, spd_b)
+        rc = proc.wait(timeout=30)
+        Path(f"{out_path}.aria2").unlink(missing_ok=True)
+        if rc == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            return True
+        out_path.unlink(missing_ok=True)
+        return False
+    except DownloadCancelledError:
+        raise
+    except Exception as e:
+        logger.debug("aria2c stream fallback (%s)", e)
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+                proc.wait(timeout=2)
+        out_path.unlink(missing_ok=True)
+        Path(f"{out_path}.aria2").unlink(missing_ok=True)
+        return False
+
+
 def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_cookies: bool = False) -> bool:
     """
     yt-dlp এক্সট্র্যাক্ট করা YouTube/HTTPS ফরম্যাটগুলোকে (যেমন 137+140 বা সিঙ্গেল MP4)
-    একক থ্রেডের বদলে ২৪-কানেকশন প্যারালাল Turbo HTTP Range-এ ডাউনলোড করে (১০-২০x স্পিড)!
+    একক থ্রেডের বদলে ১৬-কানেকশন C++ aria2c (বা ২৪-থ্রেড Turbo HTTP Range)-এ
+    ভিডিও+অডিও একসাথে প্যারালালি ডাউনলোড করে (৫–১৫x স্পিড)!
     """
     if not isinstance(info, dict):
         return False
@@ -5537,6 +5660,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     if not outtmpl or ".%(ext)s" not in outtmpl:
         return False
     stem_base = outtmpl.replace(".%(ext)s", "")
+    hooks = extra_opts.get("progress_hooks") or []
     req_mode = str(extra_opts.get("_req_mode") or "")
     raw_fmt = extra_opts.get("format")
     req_fmt = raw_fmt if isinstance(raw_fmt, str) else ""
@@ -5544,6 +5668,24 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     pp_args = (extra_opts.get("postprocessor_args") or {}).get("default") or []
     is_audio_only = req_mode == "audio" or any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
     is_novoice = req_mode == "novoice" or "-an" in pp_args or req_fmt == "bestvideo/best"
+
+    def _emit_hook(downloaded: int, total: int, speed: float, eta: Optional[float]) -> None:
+        d = {
+            "status": "downloading",
+            "downloaded_bytes": downloaded,
+            "total_bytes": total,
+            "speed": speed,
+            "eta": eta,
+        }
+        for hk in hooks:
+            hk(d)
+
+    def _hook_cancel_check() -> bool:
+        try:
+            _emit_hook(0, 0, 0.0, None)
+            return False
+        except DownloadCancelledError:
+            return True
 
     req_fmts = info.get("requested_formats")
     if isinstance(req_fmts, list) and len(req_fmts) == 2:
@@ -5563,7 +5705,72 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
         v_file = Path(f"{v_stem}.mp4")
         a_file = Path(f"{a_stem}.mp4")
         final_mp4 = Path(f"{stem_base}.mp4")
+        t0 = time.time()
         try:
+            # ১) যদি aria2c থাকে, ভিডিও + অডিও দুটি স্ট্রিমই একসাথে প্যারালাল ১৬x১৬ কানেকশনে ডাউনলোড!
+            if shutil.which("aria2c"):
+                p_lock = threading.Lock()
+                st = {"v_done": 0, "v_tot": int(f_vid.get("filesize") or f_vid.get("filesize_approx") or 0), "a_done": 0, "a_tot": int(f_aud.get("filesize") or f_aud.get("filesize_approx") or 0)}
+
+                def _upd(slot: str, d_b: int, t_b: int, _spd: float) -> None:
+                    with p_lock:
+                        st[f"{slot}_done"] = d_b
+                        if t_b > 0:
+                            st[f"{slot}_tot"] = t_b
+                        tot_d = st["v_done"] + st["a_done"]
+                        tot_t = st["v_tot"] + st["a_tot"]
+                    el = max(0.1, time.time() - t0)
+                    spd = tot_d / el
+                    eta = ((tot_t - tot_d) / spd) if (tot_t > tot_d and spd > 0) else None
+                    _emit_hook(tot_d, tot_t, spd, eta)
+
+                if is_novoice:
+                    ok_v = _aria2c_download_stream(
+                        u_vid, v_file, extra_headers=f_vid.get("http_headers"), use_cookies=use_cookies,
+                        on_progress=lambda d, t, s: _upd("v", d, t, s), cancel_check=_hook_cancel_check, connections=16,
+                    )
+                    if ok_v and v_file.exists():
+                        if FFMPEG_AVAILABLE:
+                            _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                            v_file.unlink(missing_ok=True)
+                        else:
+                            v_file.replace(final_mp4)
+                        return final_mp4.exists() and final_mp4.stat().st_size > 0
+                else:
+                    with ThreadPoolExecutor(max_workers=2) as dl_pool:
+                        fv = dl_pool.submit(
+                            _aria2c_download_stream, u_vid, v_file, f_vid.get("http_headers"), use_cookies,
+                            lambda d, t, s: _upd("v", d, t, s), _hook_cancel_check, 16,
+                        )
+                        fa = dl_pool.submit(
+                            _aria2c_download_stream, u_aud, a_file, f_aud.get("http_headers"), use_cookies,
+                            lambda d, t, s: _upd("a", d, t, s), _hook_cancel_check, 8,
+                        )
+                        ok_v, ok_a = fv.result(), fa.result()
+                    if ok_v and ok_a and v_file.exists() and a_file.exists():
+                        el_dl = max(0.1, time.time() - t0)
+                        tot_mb = (v_file.stat().st_size + a_file.stat().st_size) / (1024 * 1024)
+                        logger.info("⚡ aria2c 16+8 কানেকশন YT ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s)", tot_mb, el_dl, tot_mb / el_dl)
+                        _run_ffmpeg(
+                            [
+                                "-threads", "2",
+                                "-i", str(v_file),
+                                "-i", str(a_file),
+                                "-c", "copy",
+                                "-map", "0:v:0",
+                                "-map", "1:a:0",
+                                "-movflags", "+faststart",
+                                str(final_mp4),
+                            ]
+                        )
+                        v_file.unlink(missing_ok=True)
+                        a_file.unlink(missing_ok=True)
+                        _drop_path_page_cache(final_mp4, sync_first=True)
+                        return final_mp4.exists() and final_mp4.stat().st_size > 0
+                    v_file.unlink(missing_ok=True)
+                    a_file.unlink(missing_ok=True)
+
+            # ২) aria2c না থাকলে বা ব্যর্থ হলে ২৪-থ্রেড Turbo HTTP Range ফলব্যাক
             ok_v = _try_turbo_http_download(
                 u_vid, v_opts, use_cookies=use_cookies, extra_headers=f_vid.get("http_headers"), skip_postprocess=True
             )
@@ -5605,7 +5812,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
             a_file.unlink(missing_ok=True)
             raise
         except Exception as e:
-            logger.debug("Turbo yt-dlp dual-stream fallback (%s)", e)
+            logger.warning("Turbo yt-dlp dual-stream fallback (%s)", e)
             v_file.unlink(missing_ok=True)
             a_file.unlink(missing_ok=True)
             return False
@@ -5614,6 +5821,18 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     if isinstance(single_u, str) and single_u.startswith("http"):
         proto = str(info.get("protocol") or "").lower()
         if "m3u8" not in proto and "dash" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
+            if shutil.which("aria2c") and not is_audio_only and not is_novoice:
+                out_single = Path(f"{stem_base}.mp4")
+                t0 = time.time()
+                if _aria2c_download_stream(
+                    single_u, out_single, extra_headers=info.get("http_headers"), use_cookies=use_cookies,
+                    on_progress=lambda d, t, s: _emit_hook(d, t, s, ((t - d) / s) if (t > d and s > 0) else None),
+                    cancel_check=_hook_cancel_check, connections=16,
+                ):
+                    el_dl = max(0.1, time.time() - t0)
+                    mb = out_single.stat().st_size / (1024 * 1024)
+                    logger.info("⚡ aria2c 16-কানেকশন YT ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s)", mb, el_dl, mb / el_dl)
+                    return True
             return _try_turbo_http_download(
                 single_u,
                 extra_opts,
@@ -5633,10 +5852,133 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     return info
 
 
+def _aria2c_download_stream(
+    target_url: str,
+    out_path: Path,
+    extra_headers: Optional[dict[str, str]] = None,
+    use_cookies: bool = False,
+    on_progress: Optional[Callable[[int, int, float], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    connections: int = 16,
+) -> bool:
+    """
+    C++ aria2c ১৬-কানেকশন প্যারালাল ডাউনলোডার (YouTube / HTTPS স্ট্রিমে ৫–১৫x স্পিড + রিয়েল-টাইম প্রোগ্রেস)!
+    """
+    aria2_bin = shutil.which("aria2c")
+    if not aria2_bin:
+        return False
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        aria2_bin,
+        "--no-conf",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--file-allocation=none",
+        "--continue=true",
+        f"--max-connection-per-server={connections}",
+        f"--split={connections}",
+        "--min-split-size=1M",
+        "--piece-length=2M",
+        "--max-tries=6",
+        "--retry-wait=1",
+        "--connect-timeout=10",
+        "--timeout=20",
+        "--summary-interval=1",
+        "--console-log-level=warn",
+        "--download-result=hide",
+        "-d", str(out_path.parent),
+        "-o", out_path.name,
+    ]
+    if PROXY_URL:
+        cmd += ["--all-proxy", PROXY_URL]
+    if use_cookies and ACTIVE_COOKIES_FILE and os.path.exists(ACTIVE_COOKIES_FILE):
+        cmd += ["--load-cookies", ACTIVE_COOKIES_FILE]
+
+    ua_set = False
+    if extra_headers:
+        for hk, hv in extra_headers.items():
+            if not hk or not hv:
+                continue
+            kl = hk.lower()
+            if kl in ("host", "content-length", "range", "accept-encoding", "connection"):
+                continue
+            if kl == "user-agent":
+                cmd += ["--user-agent", str(hv)]
+                ua_set = True
+            else:
+                cmd += ["--header", f"{hk}: {hv}"]
+    if not ua_set:
+        cmd += ["--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"]
+    cmd.append(target_url)
+
+    def _parse_sz_token(tok: str) -> int:
+        m = re.match(r"([\d.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)?", tok.strip(), re.IGNORECASE)
+        if not m:
+            return 0
+        val = float(m.group(1))
+        unit = (m.group(2) or "B").lower()
+        mult = {
+            "b": 1,
+            "kib": 1024,
+            "kb": 1000,
+            "mib": 1024 * 1024,
+            "mb": 1000 * 1000,
+            "gib": 1024 * 1024 * 1024,
+            "gb": 1000 * 1000 * 1000,
+        }.get(unit, 1)
+        return int(val * mult)
+
+    proc: Optional[subprocess.Popen] = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        prog_re = re.compile(r"\[#\S+\s+([\d.]+\w*)/([\d.]+\w*)\(\d+%\).*?DL:([\d.]+\w*)")
+        for line in proc.stdout:
+            if cancel_check and cancel_check():
+                proc.kill()
+                proc.wait(timeout=3)
+                out_path.unlink(missing_ok=True)
+                Path(f"{out_path}.aria2").unlink(missing_ok=True)
+                raise DownloadCancelledError("ডাউনলোড বাতিল করা হয়েছে")
+            m = prog_re.search(line)
+            if m and on_progress is not None:
+                done_b = _parse_sz_token(m.group(1))
+                tot_b = _parse_sz_token(m.group(2))
+                spd_b = float(_parse_sz_token(m.group(3)))
+                on_progress(done_b, tot_b, spd_b)
+        rc = proc.wait(timeout=30)
+        Path(f"{out_path}.aria2").unlink(missing_ok=True)
+        if rc == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            return True
+        out_path.unlink(missing_ok=True)
+        return False
+    except DownloadCancelledError:
+        raise
+    except Exception as e:
+        logger.debug("aria2c stream fallback (%s)", e)
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+                proc.wait(timeout=2)
+        out_path.unlink(missing_ok=True)
+        Path(f"{out_path}.aria2").unlink(missing_ok=True)
+        return False
+
+
 def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_cookies: bool = False) -> bool:
     """
     yt-dlp এক্সট্র্যাক্ট করা YouTube/HTTPS ফরম্যাটগুলোকে (যেমন 137+140 বা সিঙ্গেল MP4)
-    একক থ্রেডের বদলে ২৪-কানেকশন প্যারালাল Turbo HTTP Range-এ ডাউনলোড করে (১০-২০x স্পিড)!
+    একক থ্রেডের বদলে ১৬-কানেকশন C++ aria2c (বা ২৪-থ্রেড Turbo HTTP Range)-এ
+    ভিডিও+অডিও একসাথে প্যারালালি ডাউনলোড করে (৫–১৫x স্পিড)!
     """
     if not isinstance(info, dict):
         return False
@@ -5644,6 +5986,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     if not outtmpl or ".%(ext)s" not in outtmpl:
         return False
     stem_base = outtmpl.replace(".%(ext)s", "")
+    hooks = extra_opts.get("progress_hooks") or []
     req_mode = str(extra_opts.get("_req_mode") or "")
     raw_fmt = extra_opts.get("format")
     req_fmt = raw_fmt if isinstance(raw_fmt, str) else ""
@@ -5651,6 +5994,24 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     pp_args = (extra_opts.get("postprocessor_args") or {}).get("default") or []
     is_audio_only = req_mode == "audio" or any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
     is_novoice = req_mode == "novoice" or "-an" in pp_args or req_fmt == "bestvideo/best"
+
+    def _emit_hook(downloaded: int, total: int, speed: float, eta: Optional[float]) -> None:
+        d = {
+            "status": "downloading",
+            "downloaded_bytes": downloaded,
+            "total_bytes": total,
+            "speed": speed,
+            "eta": eta,
+        }
+        for hk in hooks:
+            hk(d)
+
+    def _hook_cancel_check() -> bool:
+        try:
+            _emit_hook(0, 0, 0.0, None)
+            return False
+        except DownloadCancelledError:
+            return True
 
     req_fmts = info.get("requested_formats")
     if isinstance(req_fmts, list) and len(req_fmts) == 2:
@@ -5670,7 +6031,72 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
         v_file = Path(f"{v_stem}.mp4")
         a_file = Path(f"{a_stem}.mp4")
         final_mp4 = Path(f"{stem_base}.mp4")
+        t0 = time.time()
         try:
+            # ১) যদি aria2c থাকে, ভিডিও + অডিও দুটি স্ট্রিমই একসাথে প্যারালাল ১৬x১৬ কানেকশনে ডাউনলোড!
+            if shutil.which("aria2c"):
+                p_lock = threading.Lock()
+                st = {"v_done": 0, "v_tot": int(f_vid.get("filesize") or f_vid.get("filesize_approx") or 0), "a_done": 0, "a_tot": int(f_aud.get("filesize") or f_aud.get("filesize_approx") or 0)}
+
+                def _upd(slot: str, d_b: int, t_b: int, _spd: float) -> None:
+                    with p_lock:
+                        st[f"{slot}_done"] = d_b
+                        if t_b > 0:
+                            st[f"{slot}_tot"] = t_b
+                        tot_d = st["v_done"] + st["a_done"]
+                        tot_t = st["v_tot"] + st["a_tot"]
+                    el = max(0.1, time.time() - t0)
+                    spd = tot_d / el
+                    eta = ((tot_t - tot_d) / spd) if (tot_t > tot_d and spd > 0) else None
+                    _emit_hook(tot_d, tot_t, spd, eta)
+
+                if is_novoice:
+                    ok_v = _aria2c_download_stream(
+                        u_vid, v_file, extra_headers=f_vid.get("http_headers"), use_cookies=use_cookies,
+                        on_progress=lambda d, t, s: _upd("v", d, t, s), cancel_check=_hook_cancel_check, connections=16,
+                    )
+                    if ok_v and v_file.exists():
+                        if FFMPEG_AVAILABLE:
+                            _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                            v_file.unlink(missing_ok=True)
+                        else:
+                            v_file.replace(final_mp4)
+                        return final_mp4.exists() and final_mp4.stat().st_size > 0
+                else:
+                    with ThreadPoolExecutor(max_workers=2) as dl_pool:
+                        fv = dl_pool.submit(
+                            _aria2c_download_stream, u_vid, v_file, f_vid.get("http_headers"), use_cookies,
+                            lambda d, t, s: _upd("v", d, t, s), _hook_cancel_check, 16,
+                        )
+                        fa = dl_pool.submit(
+                            _aria2c_download_stream, u_aud, a_file, f_aud.get("http_headers"), use_cookies,
+                            lambda d, t, s: _upd("a", d, t, s), _hook_cancel_check, 8,
+                        )
+                        ok_v, ok_a = fv.result(), fa.result()
+                    if ok_v and ok_a and v_file.exists() and a_file.exists():
+                        el_dl = max(0.1, time.time() - t0)
+                        tot_mb = (v_file.stat().st_size + a_file.stat().st_size) / (1024 * 1024)
+                        logger.info("⚡ aria2c 16+8 কানেকশন YT ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s)", tot_mb, el_dl, tot_mb / el_dl)
+                        _run_ffmpeg(
+                            [
+                                "-threads", "2",
+                                "-i", str(v_file),
+                                "-i", str(a_file),
+                                "-c", "copy",
+                                "-map", "0:v:0",
+                                "-map", "1:a:0",
+                                "-movflags", "+faststart",
+                                str(final_mp4),
+                            ]
+                        )
+                        v_file.unlink(missing_ok=True)
+                        a_file.unlink(missing_ok=True)
+                        _drop_path_page_cache(final_mp4, sync_first=True)
+                        return final_mp4.exists() and final_mp4.stat().st_size > 0
+                    v_file.unlink(missing_ok=True)
+                    a_file.unlink(missing_ok=True)
+
+            # ২) aria2c না থাকলে বা ব্যর্থ হলে ২৪-থ্রেড Turbo HTTP Range ফলব্যাক
             ok_v = _try_turbo_http_download(
                 u_vid, v_opts, use_cookies=use_cookies, extra_headers=f_vid.get("http_headers"), skip_postprocess=True
             )
@@ -5712,7 +6138,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
             a_file.unlink(missing_ok=True)
             raise
         except Exception as e:
-            logger.debug("Turbo yt-dlp dual-stream fallback (%s)", e)
+            logger.warning("Turbo yt-dlp dual-stream fallback (%s)", e)
             v_file.unlink(missing_ok=True)
             a_file.unlink(missing_ok=True)
             return False
@@ -5721,6 +6147,18 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     if isinstance(single_u, str) and single_u.startswith("http"):
         proto = str(info.get("protocol") or "").lower()
         if "m3u8" not in proto and "dash" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
+            if shutil.which("aria2c") and not is_audio_only and not is_novoice:
+                out_single = Path(f"{stem_base}.mp4")
+                t0 = time.time()
+                if _aria2c_download_stream(
+                    single_u, out_single, extra_headers=info.get("http_headers"), use_cookies=use_cookies,
+                    on_progress=lambda d, t, s: _emit_hook(d, t, s, ((t - d) / s) if (t > d and s > 0) else None),
+                    cancel_check=_hook_cancel_check, connections=16,
+                ):
+                    el_dl = max(0.1, time.time() - t0)
+                    mb = out_single.stat().st_size / (1024 * 1024)
+                    logger.info("⚡ aria2c 16-কানেকশন YT ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s)", mb, el_dl, mb / el_dl)
+                    return True
             return _try_turbo_http_download(
                 single_u,
                 extra_opts,
@@ -5731,10 +6169,133 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     return False
 
 
+def _aria2c_download_stream(
+    target_url: str,
+    out_path: Path,
+    extra_headers: Optional[dict[str, str]] = None,
+    use_cookies: bool = False,
+    on_progress: Optional[Callable[[int, int, float], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    connections: int = 16,
+) -> bool:
+    """
+    C++ aria2c ১৬-কানেকশন প্যারালাল ডাউনলোডার (YouTube / HTTPS স্ট্রিমে ৫–১৫x স্পিড + রিয়েল-টাইম প্রোগ্রেস)!
+    """
+    aria2_bin = shutil.which("aria2c")
+    if not aria2_bin:
+        return False
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        aria2_bin,
+        "--no-conf",
+        "--allow-overwrite=true",
+        "--auto-file-renaming=false",
+        "--file-allocation=none",
+        "--continue=true",
+        f"--max-connection-per-server={connections}",
+        f"--split={connections}",
+        "--min-split-size=1M",
+        "--piece-length=2M",
+        "--max-tries=6",
+        "--retry-wait=1",
+        "--connect-timeout=10",
+        "--timeout=20",
+        "--summary-interval=1",
+        "--console-log-level=warn",
+        "--download-result=hide",
+        "-d", str(out_path.parent),
+        "-o", out_path.name,
+    ]
+    if PROXY_URL:
+        cmd += ["--all-proxy", PROXY_URL]
+    if use_cookies and ACTIVE_COOKIES_FILE and os.path.exists(ACTIVE_COOKIES_FILE):
+        cmd += ["--load-cookies", ACTIVE_COOKIES_FILE]
+
+    ua_set = False
+    if extra_headers:
+        for hk, hv in extra_headers.items():
+            if not hk or not hv:
+                continue
+            kl = hk.lower()
+            if kl in ("host", "content-length", "range", "accept-encoding", "connection"):
+                continue
+            if kl == "user-agent":
+                cmd += ["--user-agent", str(hv)]
+                ua_set = True
+            else:
+                cmd += ["--header", f"{hk}: {hv}"]
+    if not ua_set:
+        cmd += ["--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"]
+    cmd.append(target_url)
+
+    def _parse_sz_token(tok: str) -> int:
+        m = re.match(r"([\d.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)?", tok.strip(), re.IGNORECASE)
+        if not m:
+            return 0
+        val = float(m.group(1))
+        unit = (m.group(2) or "B").lower()
+        mult = {
+            "b": 1,
+            "kib": 1024,
+            "kb": 1000,
+            "mib": 1024 * 1024,
+            "mb": 1000 * 1000,
+            "gib": 1024 * 1024 * 1024,
+            "gb": 1000 * 1000 * 1000,
+        }.get(unit, 1)
+        return int(val * mult)
+
+    proc: Optional[subprocess.Popen] = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        prog_re = re.compile(r"\[#\S+\s+([\d.]+\w*)/([\d.]+\w*)\(\d+%\).*?DL:([\d.]+\w*)")
+        for line in proc.stdout:
+            if cancel_check and cancel_check():
+                proc.kill()
+                proc.wait(timeout=3)
+                out_path.unlink(missing_ok=True)
+                Path(f"{out_path}.aria2").unlink(missing_ok=True)
+                raise DownloadCancelledError("ডাউনলোড বাতিল করা হয়েছে")
+            m = prog_re.search(line)
+            if m and on_progress is not None:
+                done_b = _parse_sz_token(m.group(1))
+                tot_b = _parse_sz_token(m.group(2))
+                spd_b = float(_parse_sz_token(m.group(3)))
+                on_progress(done_b, tot_b, spd_b)
+        rc = proc.wait(timeout=30)
+        Path(f"{out_path}.aria2").unlink(missing_ok=True)
+        if rc == 0 and out_path.exists() and out_path.stat().st_size > 0:
+            return True
+        out_path.unlink(missing_ok=True)
+        return False
+    except DownloadCancelledError:
+        raise
+    except Exception as e:
+        logger.debug("aria2c stream fallback (%s)", e)
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+                proc.wait(timeout=2)
+        out_path.unlink(missing_ok=True)
+        Path(f"{out_path}.aria2").unlink(missing_ok=True)
+        return False
+
+
 def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_cookies: bool = False) -> bool:
     """
     yt-dlp এক্সট্র্যাক্ট করা YouTube/HTTPS ফরম্যাটগুলোকে (যেমন 137+140 বা সিঙ্গেল MP4)
-    একক থ্রেডের বদলে ২৪-কানেকশন প্যারালাল Turbo HTTP Range-এ ডাউনলোড করে (১০-২০x স্পিড)!
+    একক থ্রেডের বদলে ১৬-কানেকশন C++ aria2c (বা ২৪-থ্রেড Turbo HTTP Range)-এ
+    ভিডিও+অডিও একসাথে প্যারালালি ডাউনলোড করে (৫–১৫x স্পিড)!
     """
     if not isinstance(info, dict):
         return False
@@ -5742,6 +6303,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     if not outtmpl or ".%(ext)s" not in outtmpl:
         return False
     stem_base = outtmpl.replace(".%(ext)s", "")
+    hooks = extra_opts.get("progress_hooks") or []
     req_mode = str(extra_opts.get("_req_mode") or "")
     raw_fmt = extra_opts.get("format")
     req_fmt = raw_fmt if isinstance(raw_fmt, str) else ""
@@ -5749,6 +6311,24 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     pp_args = (extra_opts.get("postprocessor_args") or {}).get("default") or []
     is_audio_only = req_mode == "audio" or any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
     is_novoice = req_mode == "novoice" or "-an" in pp_args or req_fmt == "bestvideo/best"
+
+    def _emit_hook(downloaded: int, total: int, speed: float, eta: Optional[float]) -> None:
+        d = {
+            "status": "downloading",
+            "downloaded_bytes": downloaded,
+            "total_bytes": total,
+            "speed": speed,
+            "eta": eta,
+        }
+        for hk in hooks:
+            hk(d)
+
+    def _hook_cancel_check() -> bool:
+        try:
+            _emit_hook(0, 0, 0.0, None)
+            return False
+        except DownloadCancelledError:
+            return True
 
     req_fmts = info.get("requested_formats")
     if isinstance(req_fmts, list) and len(req_fmts) == 2:
@@ -5768,7 +6348,72 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
         v_file = Path(f"{v_stem}.mp4")
         a_file = Path(f"{a_stem}.mp4")
         final_mp4 = Path(f"{stem_base}.mp4")
+        t0 = time.time()
         try:
+            # ১) যদি aria2c থাকে, ভিডিও + অডিও দুটি স্ট্রিমই একসাথে প্যারালাল ১৬x১৬ কানেকশনে ডাউনলোড!
+            if shutil.which("aria2c"):
+                p_lock = threading.Lock()
+                st = {"v_done": 0, "v_tot": int(f_vid.get("filesize") or f_vid.get("filesize_approx") or 0), "a_done": 0, "a_tot": int(f_aud.get("filesize") or f_aud.get("filesize_approx") or 0)}
+
+                def _upd(slot: str, d_b: int, t_b: int, _spd: float) -> None:
+                    with p_lock:
+                        st[f"{slot}_done"] = d_b
+                        if t_b > 0:
+                            st[f"{slot}_tot"] = t_b
+                        tot_d = st["v_done"] + st["a_done"]
+                        tot_t = st["v_tot"] + st["a_tot"]
+                    el = max(0.1, time.time() - t0)
+                    spd = tot_d / el
+                    eta = ((tot_t - tot_d) / spd) if (tot_t > tot_d and spd > 0) else None
+                    _emit_hook(tot_d, tot_t, spd, eta)
+
+                if is_novoice:
+                    ok_v = _aria2c_download_stream(
+                        u_vid, v_file, extra_headers=f_vid.get("http_headers"), use_cookies=use_cookies,
+                        on_progress=lambda d, t, s: _upd("v", d, t, s), cancel_check=_hook_cancel_check, connections=16,
+                    )
+                    if ok_v and v_file.exists():
+                        if FFMPEG_AVAILABLE:
+                            _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                            v_file.unlink(missing_ok=True)
+                        else:
+                            v_file.replace(final_mp4)
+                        return final_mp4.exists() and final_mp4.stat().st_size > 0
+                else:
+                    with ThreadPoolExecutor(max_workers=2) as dl_pool:
+                        fv = dl_pool.submit(
+                            _aria2c_download_stream, u_vid, v_file, f_vid.get("http_headers"), use_cookies,
+                            lambda d, t, s: _upd("v", d, t, s), _hook_cancel_check, 16,
+                        )
+                        fa = dl_pool.submit(
+                            _aria2c_download_stream, u_aud, a_file, f_aud.get("http_headers"), use_cookies,
+                            lambda d, t, s: _upd("a", d, t, s), _hook_cancel_check, 8,
+                        )
+                        ok_v, ok_a = fv.result(), fa.result()
+                    if ok_v and ok_a and v_file.exists() and a_file.exists():
+                        el_dl = max(0.1, time.time() - t0)
+                        tot_mb = (v_file.stat().st_size + a_file.stat().st_size) / (1024 * 1024)
+                        logger.info("⚡ aria2c 16+8 কানেকশন YT ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s)", tot_mb, el_dl, tot_mb / el_dl)
+                        _run_ffmpeg(
+                            [
+                                "-threads", "2",
+                                "-i", str(v_file),
+                                "-i", str(a_file),
+                                "-c", "copy",
+                                "-map", "0:v:0",
+                                "-map", "1:a:0",
+                                "-movflags", "+faststart",
+                                str(final_mp4),
+                            ]
+                        )
+                        v_file.unlink(missing_ok=True)
+                        a_file.unlink(missing_ok=True)
+                        _drop_path_page_cache(final_mp4, sync_first=True)
+                        return final_mp4.exists() and final_mp4.stat().st_size > 0
+                    v_file.unlink(missing_ok=True)
+                    a_file.unlink(missing_ok=True)
+
+            # ২) aria2c না থাকলে বা ব্যর্থ হলে ২৪-থ্রেড Turbo HTTP Range ফলব্যাক
             ok_v = _try_turbo_http_download(
                 u_vid, v_opts, use_cookies=use_cookies, extra_headers=f_vid.get("http_headers"), skip_postprocess=True
             )
@@ -5810,7 +6455,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
             a_file.unlink(missing_ok=True)
             raise
         except Exception as e:
-            logger.debug("Turbo yt-dlp dual-stream fallback (%s)", e)
+            logger.warning("Turbo yt-dlp dual-stream fallback (%s)", e)
             v_file.unlink(missing_ok=True)
             a_file.unlink(missing_ok=True)
             return False
@@ -5819,6 +6464,18 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     if isinstance(single_u, str) and single_u.startswith("http"):
         proto = str(info.get("protocol") or "").lower()
         if "m3u8" not in proto and "dash" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
+            if shutil.which("aria2c") and not is_audio_only and not is_novoice:
+                out_single = Path(f"{stem_base}.mp4")
+                t0 = time.time()
+                if _aria2c_download_stream(
+                    single_u, out_single, extra_headers=info.get("http_headers"), use_cookies=use_cookies,
+                    on_progress=lambda d, t, s: _emit_hook(d, t, s, ((t - d) / s) if (t > d and s > 0) else None),
+                    cancel_check=_hook_cancel_check, connections=16,
+                ):
+                    el_dl = max(0.1, time.time() - t0)
+                    mb = out_single.stat().st_size / (1024 * 1024)
+                    logger.info("⚡ aria2c 16-কানেকশন YT ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s)", mb, el_dl, mb / el_dl)
+                    return True
             return _try_turbo_http_download(
                 single_u,
                 extra_opts,
