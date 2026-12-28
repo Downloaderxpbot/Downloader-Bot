@@ -5935,8 +5935,11 @@ def _run_ydl(url: str, extra_opts: dict, download: bool, prefer_best_quality: bo
             with yt_dlp.YoutubeDL(_ydl_clean_opts(opts)) as ydl:
                 if download and not prefer_best_quality:
                     info = _enrich_manifest_metadata(url, ydl.extract_info(url, download=False))
-                    if not _try_turbo_ytdlp_info_download(info, extra_opts, use_cookies=use_c):
-                        ydl.process_ie_result(info, download=True)
+                    if not (isinstance(info, dict) and _try_turbo_ytdlp_info_download(info, extra_opts, use_cookies=use_c)):
+                        if isinstance(info, dict) and (info.get("requested_formats") or info.get("url")):
+                            info = _enrich_manifest_metadata(url, ydl.process_info(info) or info)
+                        else:
+                            info = _enrich_manifest_metadata(url, ydl.extract_info(url, download=True))
                 else:
                     info = _enrich_manifest_metadata(url, ydl.extract_info(url, download=download))
         except DownloadError as e:
