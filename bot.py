@@ -54,6 +54,7 @@ import signal
 import copy
 import random
 import collections
+import http.client
 import http.cookiejar
 import logging
 import asyncio
@@ -4476,6 +4477,8 @@ def _try_turbo_http_download(
     use_cookies: bool = False,
     remux_ts_to_mp4: bool = False,
     extra_cookies: Optional[dict[str, str]] = None,
+    extra_headers: Optional[dict[str, str]] = None,
+    skip_postprocess: bool = False,
 ) -> bool:
     """
     সিঙ্গেল-ফাইল HTTP MP4/ভিডিও স্ট্রিমের জন্য ২৪-কানেকশন প্যারালাল Range: ডাউনলোডার (Linux pwrite + জিরো-কপি 512KB readinto)।
@@ -4516,6 +4519,10 @@ def _try_turbo_http_download(
         "Accept-Language": "en-US,en;q=0.9",
         "Connection": "keep-alive",
     }
+    if extra_headers:
+        for hk, hv in extra_headers.items():
+            if hk and hv and hk.lower() not in ("host", "content-length", "range", "accept-encoding"):
+                hdrs[hk] = str(hv)
     if custom_referer:
         hdrs["Referer"] = custom_referer
         p_ref = urlparse(custom_referer)
@@ -4730,7 +4737,10 @@ def _try_turbo_http_download(
         mb = total_size / (1024 * 1024)
         logger.info("⚡ Turbo HTTP Range ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s, threads=%d)", mb, elapsed_dl, mb / elapsed_dl, worker_count)
 
-        if is_audio_only:
+        if skip_postprocess:
+            out_raw_vid = Path(f"{stem_base}.mp4")
+            raw_path.replace(out_raw_vid)
+        elif is_audio_only:
             out_mp3 = Path(f"{stem_base}.mp3")
             _run_ffmpeg(["-threads", "2", "-i", str(raw_path), "-vn", "-acodec", "libmp3lame", "-b:a", "192k", str(out_mp3)])
             raw_path.unlink(missing_ok=True)
@@ -4818,6 +4828,10 @@ def _try_turbo_hls_download(
         "Accept-Language": "en-US,en;q=0.9",
         "Connection": "keep-alive",
     }
+    if extra_headers:
+        for hk, hv in extra_headers.items():
+            if hk and hv and hk.lower() not in ("host", "content-length", "range", "accept-encoding"):
+                hdrs[hk] = str(hv)
     if custom_referer:
         hdrs["Referer"] = custom_referer
         p_ref = urlparse(custom_referer)
@@ -5510,6 +5524,104 @@ def _enrich_manifest_metadata(url: str, info: Optional[dict]) -> Optional[dict]:
     """সরাসরি .m3u8 / .mpd / Bunny CDN লিংকের ক্ষেত্রে ক্লিন টাইটেল ও অটো-থাম্বনেইল যুক্ত করে।"""
     if not isinstance(info, dict):
         return info
+
+
+def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_cookies: bool = False) -> bool:
+    """
+    yt-dlp এক্সট্র্যাক্ট করা YouTube/HTTPS ফরম্যাটগুলোকে (যেমন 137+140 বা সিঙ্গেল MP4)
+    একক থ্রেডের বদলে ২৪-কানেকশন প্যারালাল Turbo HTTP Range-এ ডাউনলোড করে (১০-২০x স্পিড)!
+    """
+    if not isinstance(info, dict):
+        return False
+    outtmpl = str(extra_opts.get("outtmpl") or "")
+    if not outtmpl or ".%(ext)s" not in outtmpl:
+        return False
+    stem_base = outtmpl.replace(".%(ext)s", "")
+    req_mode = str(extra_opts.get("_req_mode") or "")
+    raw_fmt = extra_opts.get("format")
+    req_fmt = raw_fmt if isinstance(raw_fmt, str) else ""
+    postprocessors = extra_opts.get("postprocessors") or []
+    pp_args = (extra_opts.get("postprocessor_args") or {}).get("default") or []
+    is_audio_only = req_mode == "audio" or any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
+    is_novoice = req_mode == "novoice" or "-an" in pp_args or req_fmt == "bestvideo/best"
+
+    req_fmts = info.get("requested_formats")
+    if isinstance(req_fmts, list) and len(req_fmts) == 2:
+        f_vid, f_aud = req_fmts[0], req_fmts[1]
+        u_vid, u_aud = f_vid.get("url"), f_aud.get("url")
+        if not (isinstance(u_vid, str) and isinstance(u_aud, str) and u_vid.startswith("http") and u_aud.startswith("http")):
+            return False
+        for u_chk, f_chk in ((u_vid, f_vid), (u_aud, f_aud)):
+            proto = str(f_chk.get("protocol") or "").lower()
+            if "m3u8" in proto or "dash" in proto or ".m3u8" in u_chk.lower() or ".mpd" in u_chk.lower():
+                return False
+
+        v_stem = f"{stem_base}_tvid"
+        a_stem = f"{stem_base}_taud"
+        v_opts = {**extra_opts, "outtmpl": f"{v_stem}.%(ext)s"}
+        a_opts = {**extra_opts, "outtmpl": f"{a_stem}.%(ext)s"}
+        v_file = Path(f"{v_stem}.mp4")
+        a_file = Path(f"{a_stem}.mp4")
+        final_mp4 = Path(f"{stem_base}.mp4")
+        try:
+            ok_v = _try_turbo_http_download(
+                u_vid, v_opts, use_cookies=use_cookies, extra_headers=f_vid.get("http_headers"), skip_postprocess=True
+            )
+            if not ok_v or not v_file.exists():
+                return False
+            if is_novoice:
+                if FFMPEG_AVAILABLE:
+                    _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                    v_file.unlink(missing_ok=True)
+                else:
+                    v_file.replace(final_mp4)
+                return True
+
+            ok_a = _try_turbo_http_download(
+                u_aud, a_opts, use_cookies=use_cookies, extra_headers=f_aud.get("http_headers"), skip_postprocess=True
+            )
+            if not ok_a or not a_file.exists():
+                v_file.unlink(missing_ok=True)
+                return False
+
+            _run_ffmpeg(
+                [
+                    "-threads", "2",
+                    "-i", str(v_file),
+                    "-i", str(a_file),
+                    "-c", "copy",
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-movflags", "+faststart",
+                    str(final_mp4),
+                ]
+            )
+            v_file.unlink(missing_ok=True)
+            a_file.unlink(missing_ok=True)
+            _drop_path_page_cache(final_mp4, sync_first=True)
+            return final_mp4.exists() and final_mp4.stat().st_size > 0
+        except DownloadCancelledError:
+            v_file.unlink(missing_ok=True)
+            a_file.unlink(missing_ok=True)
+            raise
+        except Exception as e:
+            logger.debug("Turbo yt-dlp dual-stream fallback (%s)", e)
+            v_file.unlink(missing_ok=True)
+            a_file.unlink(missing_ok=True)
+            return False
+
+    single_u = info.get("url")
+    if isinstance(single_u, str) and single_u.startswith("http"):
+        proto = str(info.get("protocol") or "").lower()
+        if "m3u8" not in proto and "dash" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
+            return _try_turbo_http_download(
+                single_u,
+                extra_opts,
+                use_cookies=use_cookies,
+                extra_headers=info.get("http_headers"),
+                skip_postprocess=False,
+            )
+    return False
     raw_title = (info.get("title") or "").strip()
     if raw_title.lower() in ("", "playlist", "master", "index", "video", "manifest", "stream"):
         segs = [s for s in (urlparse(url).path or "").split("/") if s and not s.lower().endswith((".m3u8", ".mpd"))]
@@ -5519,6 +5631,202 @@ def _enrich_manifest_metadata(url: str, info: Optional[dict]) -> Optional[dict]:
         base_dir = url.split("?", 1)[0].rsplit("/", 1)[0]
         info["thumbnail"] = f"{base_dir}/thumbnail.jpg"
     return info
+
+
+def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_cookies: bool = False) -> bool:
+    """
+    yt-dlp এক্সট্র্যাক্ট করা YouTube/HTTPS ফরম্যাটগুলোকে (যেমন 137+140 বা সিঙ্গেল MP4)
+    একক থ্রেডের বদলে ২৪-কানেকশন প্যারালাল Turbo HTTP Range-এ ডাউনলোড করে (১০-২০x স্পিড)!
+    """
+    if not isinstance(info, dict):
+        return False
+    outtmpl = str(extra_opts.get("outtmpl") or "")
+    if not outtmpl or ".%(ext)s" not in outtmpl:
+        return False
+    stem_base = outtmpl.replace(".%(ext)s", "")
+    req_mode = str(extra_opts.get("_req_mode") or "")
+    raw_fmt = extra_opts.get("format")
+    req_fmt = raw_fmt if isinstance(raw_fmt, str) else ""
+    postprocessors = extra_opts.get("postprocessors") or []
+    pp_args = (extra_opts.get("postprocessor_args") or {}).get("default") or []
+    is_audio_only = req_mode == "audio" or any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
+    is_novoice = req_mode == "novoice" or "-an" in pp_args or req_fmt == "bestvideo/best"
+
+    req_fmts = info.get("requested_formats")
+    if isinstance(req_fmts, list) and len(req_fmts) == 2:
+        f_vid, f_aud = req_fmts[0], req_fmts[1]
+        u_vid, u_aud = f_vid.get("url"), f_aud.get("url")
+        if not (isinstance(u_vid, str) and isinstance(u_aud, str) and u_vid.startswith("http") and u_aud.startswith("http")):
+            return False
+        for u_chk, f_chk in ((u_vid, f_vid), (u_aud, f_aud)):
+            proto = str(f_chk.get("protocol") or "").lower()
+            if "m3u8" in proto or "dash" in proto or ".m3u8" in u_chk.lower() or ".mpd" in u_chk.lower():
+                return False
+
+        v_stem = f"{stem_base}_tvid"
+        a_stem = f"{stem_base}_taud"
+        v_opts = {**extra_opts, "outtmpl": f"{v_stem}.%(ext)s"}
+        a_opts = {**extra_opts, "outtmpl": f"{a_stem}.%(ext)s"}
+        v_file = Path(f"{v_stem}.mp4")
+        a_file = Path(f"{a_stem}.mp4")
+        final_mp4 = Path(f"{stem_base}.mp4")
+        try:
+            ok_v = _try_turbo_http_download(
+                u_vid, v_opts, use_cookies=use_cookies, extra_headers=f_vid.get("http_headers"), skip_postprocess=True
+            )
+            if not ok_v or not v_file.exists():
+                return False
+            if is_novoice:
+                if FFMPEG_AVAILABLE:
+                    _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                    v_file.unlink(missing_ok=True)
+                else:
+                    v_file.replace(final_mp4)
+                return True
+
+            ok_a = _try_turbo_http_download(
+                u_aud, a_opts, use_cookies=use_cookies, extra_headers=f_aud.get("http_headers"), skip_postprocess=True
+            )
+            if not ok_a or not a_file.exists():
+                v_file.unlink(missing_ok=True)
+                return False
+
+            _run_ffmpeg(
+                [
+                    "-threads", "2",
+                    "-i", str(v_file),
+                    "-i", str(a_file),
+                    "-c", "copy",
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-movflags", "+faststart",
+                    str(final_mp4),
+                ]
+            )
+            v_file.unlink(missing_ok=True)
+            a_file.unlink(missing_ok=True)
+            _drop_path_page_cache(final_mp4, sync_first=True)
+            return final_mp4.exists() and final_mp4.stat().st_size > 0
+        except DownloadCancelledError:
+            v_file.unlink(missing_ok=True)
+            a_file.unlink(missing_ok=True)
+            raise
+        except Exception as e:
+            logger.debug("Turbo yt-dlp dual-stream fallback (%s)", e)
+            v_file.unlink(missing_ok=True)
+            a_file.unlink(missing_ok=True)
+            return False
+
+    single_u = info.get("url")
+    if isinstance(single_u, str) and single_u.startswith("http"):
+        proto = str(info.get("protocol") or "").lower()
+        if "m3u8" not in proto and "dash" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
+            return _try_turbo_http_download(
+                single_u,
+                extra_opts,
+                use_cookies=use_cookies,
+                extra_headers=info.get("http_headers"),
+                skip_postprocess=False,
+            )
+    return False
+
+
+def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_cookies: bool = False) -> bool:
+    """
+    yt-dlp এক্সট্র্যাক্ট করা YouTube/HTTPS ফরম্যাটগুলোকে (যেমন 137+140 বা সিঙ্গেল MP4)
+    একক থ্রেডের বদলে ২৪-কানেকশন প্যারালাল Turbo HTTP Range-এ ডাউনলোড করে (১০-২০x স্পিড)!
+    """
+    if not isinstance(info, dict):
+        return False
+    outtmpl = str(extra_opts.get("outtmpl") or "")
+    if not outtmpl or ".%(ext)s" not in outtmpl:
+        return False
+    stem_base = outtmpl.replace(".%(ext)s", "")
+    req_mode = str(extra_opts.get("_req_mode") or "")
+    raw_fmt = extra_opts.get("format")
+    req_fmt = raw_fmt if isinstance(raw_fmt, str) else ""
+    postprocessors = extra_opts.get("postprocessors") or []
+    pp_args = (extra_opts.get("postprocessor_args") or {}).get("default") or []
+    is_audio_only = req_mode == "audio" or any(p.get("key") == "FFmpegExtractAudio" for p in postprocessors) or req_fmt == "bestaudio/best"
+    is_novoice = req_mode == "novoice" or "-an" in pp_args or req_fmt == "bestvideo/best"
+
+    req_fmts = info.get("requested_formats")
+    if isinstance(req_fmts, list) and len(req_fmts) == 2:
+        f_vid, f_aud = req_fmts[0], req_fmts[1]
+        u_vid, u_aud = f_vid.get("url"), f_aud.get("url")
+        if not (isinstance(u_vid, str) and isinstance(u_aud, str) and u_vid.startswith("http") and u_aud.startswith("http")):
+            return False
+        for u_chk, f_chk in ((u_vid, f_vid), (u_aud, f_aud)):
+            proto = str(f_chk.get("protocol") or "").lower()
+            if "m3u8" in proto or "dash" in proto or ".m3u8" in u_chk.lower() or ".mpd" in u_chk.lower():
+                return False
+
+        v_stem = f"{stem_base}_tvid"
+        a_stem = f"{stem_base}_taud"
+        v_opts = {**extra_opts, "outtmpl": f"{v_stem}.%(ext)s"}
+        a_opts = {**extra_opts, "outtmpl": f"{a_stem}.%(ext)s"}
+        v_file = Path(f"{v_stem}.mp4")
+        a_file = Path(f"{a_stem}.mp4")
+        final_mp4 = Path(f"{stem_base}.mp4")
+        try:
+            ok_v = _try_turbo_http_download(
+                u_vid, v_opts, use_cookies=use_cookies, extra_headers=f_vid.get("http_headers"), skip_postprocess=True
+            )
+            if not ok_v or not v_file.exists():
+                return False
+            if is_novoice:
+                if FFMPEG_AVAILABLE:
+                    _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                    v_file.unlink(missing_ok=True)
+                else:
+                    v_file.replace(final_mp4)
+                return True
+
+            ok_a = _try_turbo_http_download(
+                u_aud, a_opts, use_cookies=use_cookies, extra_headers=f_aud.get("http_headers"), skip_postprocess=True
+            )
+            if not ok_a or not a_file.exists():
+                v_file.unlink(missing_ok=True)
+                return False
+
+            _run_ffmpeg(
+                [
+                    "-threads", "2",
+                    "-i", str(v_file),
+                    "-i", str(a_file),
+                    "-c", "copy",
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-movflags", "+faststart",
+                    str(final_mp4),
+                ]
+            )
+            v_file.unlink(missing_ok=True)
+            a_file.unlink(missing_ok=True)
+            _drop_path_page_cache(final_mp4, sync_first=True)
+            return final_mp4.exists() and final_mp4.stat().st_size > 0
+        except DownloadCancelledError:
+            v_file.unlink(missing_ok=True)
+            a_file.unlink(missing_ok=True)
+            raise
+        except Exception as e:
+            logger.debug("Turbo yt-dlp dual-stream fallback (%s)", e)
+            v_file.unlink(missing_ok=True)
+            a_file.unlink(missing_ok=True)
+            return False
+
+    single_u = info.get("url")
+    if isinstance(single_u, str) and single_u.startswith("http"):
+        proto = str(info.get("protocol") or "").lower()
+        if "m3u8" not in proto and "dash" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
+            return _try_turbo_http_download(
+                single_u,
+                extra_opts,
+                use_cookies=use_cookies,
+                extra_headers=info.get("http_headers"),
+                skip_postprocess=False,
+            )
+    return False
 
 
 def _run_ydl(url: str, extra_opts: dict, download: bool, prefer_best_quality: bool = False) -> Optional[dict]:
@@ -5625,7 +5933,12 @@ def _run_ydl(url: str, extra_opts: dict, download: bool, prefer_best_quality: bo
         )
         try:
             with yt_dlp.YoutubeDL(_ydl_clean_opts(opts)) as ydl:
-                info = _enrich_manifest_metadata(url, ydl.extract_info(url, download=download))
+                if download and not prefer_best_quality:
+                    info = _enrich_manifest_metadata(url, ydl.extract_info(url, download=False))
+                    if not _try_turbo_ytdlp_info_download(info, extra_opts, use_cookies=use_c):
+                        ydl.process_ie_result(info, download=True)
+                else:
+                    info = _enrich_manifest_metadata(url, ydl.extract_info(url, download=download))
         except DownloadError as e:
             last_err = e
             msg = str(e)
@@ -6594,13 +6907,36 @@ def _download_learnix_thumbnail_sync(stored_url: str, file_id: str, info_hint: O
         cached = _get_cached_extract_info(clean_u)
         if isinstance(cached, dict):
             info = dict(cached)
-    if not info or (not info.get("thumbnail") and not info.get("thumbnails")):
+
+    # YouTube লিংক হলে ডাবল deno JS এক্সট্র্যাকশন এড়িয়ে ০.২ সেকেন্ডে সরাসরি i.ytimg.com থেকে থাম্বনেইল আনা
+    yt_cand_urls: list[str] = []
+    if _is_youtube_url(clean_u) and not info.get("thumbnail") and not info.get("thumbnails"):
+        p_yt = urlparse(clean_u)
+        vid = ""
+        if (p_yt.hostname or "").lower() == "youtu.be":
+            vid = (p_yt.path or "").strip("/").split("/")[0]
+        else:
+            qs_yt = parse_qs(p_yt.query)
+            vid = (qs_yt.get("v") or [""])[0]
+            if not vid:
+                m_yv = re.search(r"/(?:shorts|live|embed)/([A-Za-z0-9_-]{6,})", p_yt.path or "")
+                if m_yv:
+                    vid = m_yv.group(1)
+        if vid:
+            yt_cand_urls = [
+                f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+                f"https://i.ytimg.com/vi/{vid}/sddefault.jpg",
+                f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            ]
+
+    if not yt_cand_urls and (not info or (not info.get("thumbnail") and not info.get("thumbnails"))):
         with contextlib.suppress(Exception):
             extracted = _extract_info_sync(stored_url)
             if isinstance(extracted, dict):
                 info = extracted
+                _put_cached_extract_info(clean_u, info)
 
-    cand_urls: list[str] = []
+    cand_urls: list[str] = list(yt_cand_urls)
     thumbnails = info.get("thumbnails") or []
     if isinstance(thumbnails, list) and thumbnails:
         scored: list[tuple[int, str]] = []
@@ -6763,13 +7099,13 @@ class _StreamingMultipartBody:
                 self._cur_fh.close()
             self._cur_fh = None
 
-    def read(self, size: int = 262144) -> bytes:
+    def read(self, size: int = 1048576) -> bytes:
         if self._cancel_check and self._cancel_check():
             self.close()
             raise DownloadCancelledError("API Course আপলোড বাতিল করা হয়েছে")
 
         if size is None or size < 0:
-            size = 262144
+            size = 1048576
         if size == 0:
             return b""
 
@@ -6798,7 +7134,7 @@ class _StreamingMultipartBody:
                     self._seg_idx += 1
                     self._seg_offset = 0
                     continue
-                to_read = min(need, self._cur_file_rem, 262144)
+                to_read = min(need, self._cur_file_rem, 1048576)
                 chunk = self._cur_fh.read(to_read)
                 if not chunk:
                     self.close()
@@ -6930,12 +7266,24 @@ def _upload_to_learnix_sync(
                 "User-Agent": "LearnixAutoUploader/2.0",
             }
             try:
-                resp = requests.post(
-                    target_endpoint,
-                    data=body,
-                    headers=hdrs,
-                    timeout=(30, 600),
-                )
+                # Python http.client এর ডিফল্ট 8KB blocksize এড়িয়ে ১MB blocksize + TCP_NODELAY + 4MB SO_SNDBUF এ সরাসরি স্ট্রিমিং আপলোড!
+                p_ep = urlparse(target_endpoint)
+                ep_path = (p_ep.path or "/") + (f"?{p_ep.query}" if p_ep.query else "")
+                conn_cls = http.client.HTTPSConnection if p_ep.scheme.lower() == "https" else http.client.HTTPConnection
+                conn = conn_cls(p_ep.netloc, timeout=600, blocksize=1048576)
+                try:
+                    conn.connect()
+                    if conn.sock is not None:
+                        with contextlib.suppress(OSError):
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+                    conn.request("POST", ep_path, body=body, headers=hdrs)
+                    h_resp = conn.getresponse()
+                    status_code = h_resp.status
+                    raw_resp_text = h_resp.read().decode("utf-8", errors="replace")
+                finally:
+                    with contextlib.suppress(Exception):
+                        conn.close()
             except DownloadCancelledError:
                 raise
             except Exception as net_err:
@@ -6951,22 +7299,22 @@ def _upload_to_learnix_sync(
             finally:
                 body.close()
 
-            if 200 <= resp.status_code < 300:
+            if 200 <= status_code < 300:
                 try:
-                    data = resp.json()
+                    data = json.loads(raw_resp_text)
                     return data if isinstance(data, dict) else {"raw": data}
                 except Exception:
-                    return {"status_code": resp.status_code, "raw_text": (resp.text or "")[:400]}
+                    return {"status_code": status_code, "raw_text": raw_resp_text[:400]}
 
-            err_detail = (resp.text or "").strip()[:450]
+            err_detail = raw_resp_text.strip()[:450]
             with contextlib.suppress(Exception):
-                j_err = resp.json()
+                j_err = json.loads(raw_resp_text)
                 if isinstance(j_err, dict):
                     err_detail = str(j_err.get("error") or j_err.get("message") or err_detail)
 
             low_err = err_detail.lower()
             is_too_large = (
-                resp.status_code == 413
+                status_code == 413
                 or "too large" in low_err
                 or "file size" in low_err
                 or "payload" in low_err
@@ -6974,19 +7322,19 @@ def _upload_to_learnix_sync(
                 or "exceed" in low_err
             )
             if is_too_large:
-                raise LearnixFileTooLargeError(f"Learnix API HTTP {resp.status_code}: {err_detail}")
+                raise LearnixFileTooLargeError(f"Learnix API HTTP {status_code}: {err_detail}")
 
             # 502/504 (>1.5GB) হলে Learnix সার্ভার প্রসেস টাইমআউট/OOM খেয়েছে; একই ফাইল বারবার পাঠালে শুধু সময় নষ্ট হয়
-            if resp.status_code in (502, 504) and file_size_bytes > 1500 * 1024 * 1024:
-                raise LearnixFileTooLargeError(f"Learnix API HTTP {resp.status_code} (বড় ফাইল প্রসেসিং টাইমআউট/মেমোরি লিমিট)")
+            if status_code in (502, 504) and file_size_bytes > 1500 * 1024 * 1024:
+                raise LearnixFileTooLargeError(f"Learnix API HTTP {status_code} (বড় ফাইল প্রসেসিং টাইমআউট/মেমোরি লিমিট)")
 
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts:
+            if status_code in (429, 500, 502, 503, 504) and attempt < max_attempts:
                 wait_s = 3 * attempt
-                logger.warning("Learnix HTTP %d retry %d/%d in %ds: %s", resp.status_code, attempt, max_attempts, wait_s, err_detail[:180])
+                logger.warning("Learnix HTTP %d retry %d/%d in %ds: %s", status_code, attempt, max_attempts, wait_s, err_detail[:180])
                 time.sleep(wait_s)
                 continue
 
-            raise LearnixAPIError(f"Learnix API HTTP {resp.status_code}: {err_detail}")
+            raise LearnixAPIError(f"Learnix API HTTP {status_code}: {err_detail}")
     finally:
         if remuxed_tmp is not None:
             remuxed_tmp.unlink(missing_ok=True)
