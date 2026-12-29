@@ -1216,7 +1216,7 @@ def _base_ydl_opts(
         "continuedl": True,
         "restrictfilenames": True,
         "socket_timeout": 15,
-        "concurrent_fragment_downloads": min(MAX_DL_THREADS, 12 if is_youtube else 8),
+        "concurrent_fragment_downloads": min(MAX_DL_THREADS, 24 if is_youtube else 12),
         "buffersize": 512 * 1024,
         "geo_bypass": True,
         "postprocessor_args": {"default": ["-loglevel", "error", "-nostats", "-threads", "2"]},
@@ -1225,8 +1225,9 @@ def _base_ydl_opts(
     }
 
     if is_youtube:
-        # YouTube এর থ্রটলিং এড়াতে 10MB চাঙ্ক-রেঞ্জ কেবল YouTube-এই ব্যবহার করা হয় (অন্য সাইটে একটানা স্ট্রিম চলে)
+        # YouTube এর থ্রটলিং এড়াতে 10MB চাঙ্ক-রেঞ্জ ও IPv4 লক (aria2c/Turbo-র সাথে IP মিসম্যাচ 403 এড়াতে)
         opts["http_chunk_size"] = 10 * 1024 * 1024
+        opts["source_address"] = "0.0.0.0"
         # YouTube এর জন্য yt-dlp কে তার নিজস্ব per-client User-Agent (tv, visionos, android, ios, mweb)
         # ব্যবহার করতে দেওয়া হয় — কাস্টম ডেস্কটপ http_headers দিলে ক্লায়েন্ট মিসম্যাচে 429/403 হয়।
         if player_clients:
@@ -5546,6 +5547,8 @@ def _aria2c_download_stream(
     cmd = [
         aria2_bin,
         "--no-conf",
+        "--disable-ipv6=true",
+        "--http-accept-gzip=false",
         "--allow-overwrite=true",
         "--auto-file-renaming=false",
         "--file-allocation=none",
@@ -5553,7 +5556,7 @@ def _aria2c_download_stream(
         f"--max-connection-per-server={connections}",
         f"--split={connections}",
         "--min-split-size=1M",
-        "--piece-length=2M",
+        "--piece-length=1M",
         "--max-tries=6",
         "--retry-wait=1",
         "--connect-timeout=10",
@@ -5616,6 +5619,7 @@ def _aria2c_download_stream(
         )
         assert proc.stdout is not None
         prog_re = re.compile(r"\[#\S+\s+([\d.]+\w*)/([\d.]+\w*)\(\d+%\).*?DL:([\d.]+\w*)")
+        tail_lines: list[str] = []
         for line in proc.stdout:
             if cancel_check and cancel_check():
                 proc.kill()
@@ -5623,6 +5627,11 @@ def _aria2c_download_stream(
                 out_path.unlink(missing_ok=True)
                 Path(f"{out_path}.aria2").unlink(missing_ok=True)
                 raise DownloadCancelledError("ডাউনলোড বাতিল করা হয়েছে")
+            s_ln = line.strip()
+            if s_ln:
+                tail_lines.append(s_ln[:180])
+                if len(tail_lines) > 4:
+                    tail_lines.pop(0)
             m = prog_re.search(line)
             if m and on_progress is not None:
                 done_b = _parse_sz_token(m.group(1))
@@ -5633,6 +5642,7 @@ def _aria2c_download_stream(
         Path(f"{out_path}.aria2").unlink(missing_ok=True)
         if rc == 0 and out_path.exists() and out_path.stat().st_size > 0:
             return True
+        logger.warning("aria2c exited rc=%s for %s: %s", rc, out_path.name, " | ".join(tail_lines[-2:]))
         out_path.unlink(missing_ok=True)
         return False
     except DownloadCancelledError:
@@ -5695,7 +5705,9 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
             return False
         for u_chk, f_chk in ((u_vid, f_vid), (u_aud, f_aud)):
             proto = str(f_chk.get("protocol") or "").lower()
-            if "m3u8" in proto or "dash" in proto or ".m3u8" in u_chk.lower() or ".mpd" in u_chk.lower():
+            has_frags = bool(f_chk.get("fragments"))
+            if has_frags or "m3u8" in proto or ".m3u8" in u_chk.lower() or ".mpd" in u_chk.lower():
+                logger.info("Turbo YT dual-stream skipped (proto=%s, frags=%s) — using yt-dlp %d-thread", proto, has_frags, MAX_DL_THREADS)
                 return False
 
         v_stem = f"{stem_base}_tvid"
@@ -5820,7 +5832,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     single_u = info.get("url")
     if isinstance(single_u, str) and single_u.startswith("http"):
         proto = str(info.get("protocol") or "").lower()
-        if "m3u8" not in proto and "dash" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
+        has_frags = bool(info.get("fragments"))
+        if not has_frags and "m3u8" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
             if shutil.which("aria2c") and not is_audio_only and not is_novoice:
                 out_single = Path(f"{stem_base}.mp4")
                 t0 = time.time()
@@ -5872,6 +5885,8 @@ def _aria2c_download_stream(
     cmd = [
         aria2_bin,
         "--no-conf",
+        "--disable-ipv6=true",
+        "--http-accept-gzip=false",
         "--allow-overwrite=true",
         "--auto-file-renaming=false",
         "--file-allocation=none",
@@ -5879,7 +5894,7 @@ def _aria2c_download_stream(
         f"--max-connection-per-server={connections}",
         f"--split={connections}",
         "--min-split-size=1M",
-        "--piece-length=2M",
+        "--piece-length=1M",
         "--max-tries=6",
         "--retry-wait=1",
         "--connect-timeout=10",
@@ -5942,6 +5957,7 @@ def _aria2c_download_stream(
         )
         assert proc.stdout is not None
         prog_re = re.compile(r"\[#\S+\s+([\d.]+\w*)/([\d.]+\w*)\(\d+%\).*?DL:([\d.]+\w*)")
+        tail_lines: list[str] = []
         for line in proc.stdout:
             if cancel_check and cancel_check():
                 proc.kill()
@@ -5949,6 +5965,11 @@ def _aria2c_download_stream(
                 out_path.unlink(missing_ok=True)
                 Path(f"{out_path}.aria2").unlink(missing_ok=True)
                 raise DownloadCancelledError("ডাউনলোড বাতিল করা হয়েছে")
+            s_ln = line.strip()
+            if s_ln:
+                tail_lines.append(s_ln[:180])
+                if len(tail_lines) > 4:
+                    tail_lines.pop(0)
             m = prog_re.search(line)
             if m and on_progress is not None:
                 done_b = _parse_sz_token(m.group(1))
@@ -5959,6 +5980,7 @@ def _aria2c_download_stream(
         Path(f"{out_path}.aria2").unlink(missing_ok=True)
         if rc == 0 and out_path.exists() and out_path.stat().st_size > 0:
             return True
+        logger.warning("aria2c exited rc=%s for %s: %s", rc, out_path.name, " | ".join(tail_lines[-2:]))
         out_path.unlink(missing_ok=True)
         return False
     except DownloadCancelledError:
@@ -6021,7 +6043,9 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
             return False
         for u_chk, f_chk in ((u_vid, f_vid), (u_aud, f_aud)):
             proto = str(f_chk.get("protocol") or "").lower()
-            if "m3u8" in proto or "dash" in proto or ".m3u8" in u_chk.lower() or ".mpd" in u_chk.lower():
+            has_frags = bool(f_chk.get("fragments"))
+            if has_frags or "m3u8" in proto or ".m3u8" in u_chk.lower() or ".mpd" in u_chk.lower():
+                logger.info("Turbo YT dual-stream skipped (proto=%s, frags=%s) — using yt-dlp %d-thread", proto, has_frags, MAX_DL_THREADS)
                 return False
 
         v_stem = f"{stem_base}_tvid"
@@ -6146,7 +6170,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     single_u = info.get("url")
     if isinstance(single_u, str) and single_u.startswith("http"):
         proto = str(info.get("protocol") or "").lower()
-        if "m3u8" not in proto and "dash" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
+        has_frags = bool(info.get("fragments"))
+        if not has_frags and "m3u8" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
             if shutil.which("aria2c") and not is_audio_only and not is_novoice:
                 out_single = Path(f"{stem_base}.mp4")
                 t0 = time.time()
@@ -6189,6 +6214,8 @@ def _aria2c_download_stream(
     cmd = [
         aria2_bin,
         "--no-conf",
+        "--disable-ipv6=true",
+        "--http-accept-gzip=false",
         "--allow-overwrite=true",
         "--auto-file-renaming=false",
         "--file-allocation=none",
@@ -6196,7 +6223,7 @@ def _aria2c_download_stream(
         f"--max-connection-per-server={connections}",
         f"--split={connections}",
         "--min-split-size=1M",
-        "--piece-length=2M",
+        "--piece-length=1M",
         "--max-tries=6",
         "--retry-wait=1",
         "--connect-timeout=10",
@@ -6259,6 +6286,7 @@ def _aria2c_download_stream(
         )
         assert proc.stdout is not None
         prog_re = re.compile(r"\[#\S+\s+([\d.]+\w*)/([\d.]+\w*)\(\d+%\).*?DL:([\d.]+\w*)")
+        tail_lines: list[str] = []
         for line in proc.stdout:
             if cancel_check and cancel_check():
                 proc.kill()
@@ -6266,6 +6294,11 @@ def _aria2c_download_stream(
                 out_path.unlink(missing_ok=True)
                 Path(f"{out_path}.aria2").unlink(missing_ok=True)
                 raise DownloadCancelledError("ডাউনলোড বাতিল করা হয়েছে")
+            s_ln = line.strip()
+            if s_ln:
+                tail_lines.append(s_ln[:180])
+                if len(tail_lines) > 4:
+                    tail_lines.pop(0)
             m = prog_re.search(line)
             if m and on_progress is not None:
                 done_b = _parse_sz_token(m.group(1))
@@ -6276,6 +6309,7 @@ def _aria2c_download_stream(
         Path(f"{out_path}.aria2").unlink(missing_ok=True)
         if rc == 0 and out_path.exists() and out_path.stat().st_size > 0:
             return True
+        logger.warning("aria2c exited rc=%s for %s: %s", rc, out_path.name, " | ".join(tail_lines[-2:]))
         out_path.unlink(missing_ok=True)
         return False
     except DownloadCancelledError:
@@ -6338,7 +6372,9 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
             return False
         for u_chk, f_chk in ((u_vid, f_vid), (u_aud, f_aud)):
             proto = str(f_chk.get("protocol") or "").lower()
-            if "m3u8" in proto or "dash" in proto or ".m3u8" in u_chk.lower() or ".mpd" in u_chk.lower():
+            has_frags = bool(f_chk.get("fragments"))
+            if has_frags or "m3u8" in proto or ".m3u8" in u_chk.lower() or ".mpd" in u_chk.lower():
+                logger.info("Turbo YT dual-stream skipped (proto=%s, frags=%s) — using yt-dlp %d-thread", proto, has_frags, MAX_DL_THREADS)
                 return False
 
         v_stem = f"{stem_base}_tvid"
@@ -6463,7 +6499,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
     single_u = info.get("url")
     if isinstance(single_u, str) and single_u.startswith("http"):
         proto = str(info.get("protocol") or "").lower()
-        if "m3u8" not in proto and "dash" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
+        has_frags = bool(info.get("fragments"))
+        if not has_frags and "m3u8" not in proto and ".m3u8" not in single_u.lower() and ".mpd" not in single_u.lower():
             if shutil.which("aria2c") and not is_audio_only and not is_novoice:
                 out_single = Path(f"{stem_base}.mp4")
                 t0 = time.time()
