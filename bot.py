@@ -200,8 +200,8 @@ RENDER_API_KEY = os.environ.get("RENDER_API_KEY", "").strip()
 RENDER_SERVICE_ID = os.environ.get("RENDER_SERVICE_ID", "").strip()
 MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("MAX_CONCURRENT_DL", "1"))
 MAX_QUEUE_SLOTS = max(1, int(os.environ.get("MAX_QUEUE_SLOTS", "5")))
-MAX_DL_THREADS = int(os.environ.get("MAX_DL_THREADS", "28"))
-MAX_HTTP_RANGE_THREADS = int(os.environ.get("MAX_HTTP_RANGE_THREADS", "24"))
+MAX_DL_THREADS = int(os.environ.get("MAX_DL_THREADS", "32"))
+MAX_HTTP_RANGE_THREADS = int(os.environ.get("MAX_HTTP_RANGE_THREADS", "32"))
 MAX_UL_THREADS = int(os.environ.get("MAX_UL_THREADS", "32"))
 UPLOAD_PIPELINE_DEPTH = int(os.environ.get("UPLOAD_PIPELINE_DEPTH", "5"))
 MIN_FREE_DISK_MB = int(os.environ.get("MIN_FREE_DISK_MB", "500"))
@@ -4569,7 +4569,7 @@ def _try_turbo_http_download(
         return False
 
     raw_path = Path(f"{stem_base}_turboraw.mp4")
-    worker_count = max(1, min(MAX_HTTP_RANGE_THREADS, 24))
+    worker_count = max(1, min(MAX_HTTP_RANGE_THREADS, 32))
     seg_size = max(2 * 1024 * 1024, min(10 * 1024 * 1024, math.ceil(total_size / worker_count)))
     segments: list[tuple[int, int]] = []
     pos = 0
@@ -4608,7 +4608,7 @@ def _try_turbo_http_download(
             nonlocal downloaded_bytes, last_hook_ts
             s_byte, e_byte = seg
             expected = e_byte - s_byte + 1
-            buf = bytearray(524_288)
+            buf = bytearray(1_048_576)
             for attempt in range(4):
                 if abort_flag.is_set():
                     return
@@ -4984,7 +4984,7 @@ def _try_turbo_hls_download(
     has_discontinuity = "#EXT-X-DISCONTINUITY" in m_text
     can_live_pipe_mux = (not is_audio_only) and (not has_discontinuity) and (total_segs >= 4)
     is_strict_cdn = "project1content.com" in base_m_url.lower()
-    max_hls_workers = 10 if is_strict_cdn else 28
+    max_hls_workers = 12 if is_strict_cdn else 32
     workers_n = max(4, min(MAX_DL_THREADS, max_hls_workers, total_segs))
     prog_lock = threading.Lock()
     rate_lock = threading.Lock()
@@ -5189,7 +5189,7 @@ def _try_turbo_hls_download(
                         mux_cond.notify_all()
                 return
 
-            buf = bytearray(524_288)
+            buf = bytearray(1_048_576)
             rl_tries = 0
             err_tries = 0
             while not abort_flag.is_set():
@@ -5555,6 +5555,9 @@ def _aria2c_download_stream(
         "--continue=true",
         f"--max-connection-per-server={connections}",
         f"--split={connections}",
+        "--optimize-concurrent-downloads=true",
+        "--stream-piece-selector=inorder",
+        "--disk-cache=32M",
         "--min-split-size=1M",
         "--piece-length=1M",
         "--max-tries=6",
@@ -5743,7 +5746,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                     )
                     if ok_v and v_file.exists():
                         if FFMPEG_AVAILABLE:
-                            _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                            fs_flags = ["-movflags", "+faststart"] if v_file.stat().st_size <= 150 * 1024 * 1024 else []
+                            _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", *fs_flags, str(final_mp4)])
                             v_file.unlink(missing_ok=True)
                         else:
                             v_file.replace(final_mp4)
@@ -5761,8 +5765,10 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                         ok_v, ok_a = fv.result(), fa.result()
                     if ok_v and ok_a and v_file.exists() and a_file.exists():
                         el_dl = max(0.1, time.time() - t0)
-                        tot_mb = (v_file.stat().st_size + a_file.stat().st_size) / (1024 * 1024)
+                        tot_bytes_dl = v_file.stat().st_size + a_file.stat().st_size
+                        tot_mb = tot_bytes_dl / (1024 * 1024)
                         logger.info("⚡ aria2c 16+8 কানেকশন YT ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s)", tot_mb, el_dl, tot_mb / el_dl)
+                        fs_flags = ["-movflags", "+faststart"] if tot_bytes_dl <= 150 * 1024 * 1024 else []
                         _run_ffmpeg(
                             [
                                 "-threads", "2",
@@ -5771,7 +5777,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                                 "-c", "copy",
                                 "-map", "0:v:0",
                                 "-map", "1:a:0",
-                                "-movflags", "+faststart",
+                                *fs_flags,
                                 str(final_mp4),
                             ]
                         )
@@ -5790,7 +5796,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                 return False
             if is_novoice:
                 if FFMPEG_AVAILABLE:
-                    _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                    fs_flags_nv = ["-movflags", "+faststart"] if v_file.stat().st_size <= 150 * 1024 * 1024 else []
+                    _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", *fs_flags_nv, str(final_mp4)])
                     v_file.unlink(missing_ok=True)
                 else:
                     v_file.replace(final_mp4)
@@ -5803,6 +5810,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                 v_file.unlink(missing_ok=True)
                 return False
 
+            tot_tb = v_file.stat().st_size + a_file.stat().st_size
+            fs_flags_tb = ["-movflags", "+faststart"] if tot_tb <= 150 * 1024 * 1024 else []
             _run_ffmpeg(
                 [
                     "-threads", "2",
@@ -5811,7 +5820,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                     "-c", "copy",
                     "-map", "0:v:0",
                     "-map", "1:a:0",
-                    "-movflags", "+faststart",
+                    *fs_flags_tb,
                     str(final_mp4),
                 ]
             )
@@ -5893,6 +5902,9 @@ def _aria2c_download_stream(
         "--continue=true",
         f"--max-connection-per-server={connections}",
         f"--split={connections}",
+        "--optimize-concurrent-downloads=true",
+        "--stream-piece-selector=inorder",
+        "--disk-cache=32M",
         "--min-split-size=1M",
         "--piece-length=1M",
         "--max-tries=6",
@@ -6081,7 +6093,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                     )
                     if ok_v and v_file.exists():
                         if FFMPEG_AVAILABLE:
-                            _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                            fs_flags = ["-movflags", "+faststart"] if v_file.stat().st_size <= 150 * 1024 * 1024 else []
+                            _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", *fs_flags, str(final_mp4)])
                             v_file.unlink(missing_ok=True)
                         else:
                             v_file.replace(final_mp4)
@@ -6099,8 +6112,10 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                         ok_v, ok_a = fv.result(), fa.result()
                     if ok_v and ok_a and v_file.exists() and a_file.exists():
                         el_dl = max(0.1, time.time() - t0)
-                        tot_mb = (v_file.stat().st_size + a_file.stat().st_size) / (1024 * 1024)
+                        tot_bytes_dl = v_file.stat().st_size + a_file.stat().st_size
+                        tot_mb = tot_bytes_dl / (1024 * 1024)
                         logger.info("⚡ aria2c 16+8 কানেকশন YT ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s)", tot_mb, el_dl, tot_mb / el_dl)
+                        fs_flags = ["-movflags", "+faststart"] if tot_bytes_dl <= 150 * 1024 * 1024 else []
                         _run_ffmpeg(
                             [
                                 "-threads", "2",
@@ -6109,7 +6124,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                                 "-c", "copy",
                                 "-map", "0:v:0",
                                 "-map", "1:a:0",
-                                "-movflags", "+faststart",
+                                *fs_flags,
                                 str(final_mp4),
                             ]
                         )
@@ -6128,7 +6143,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                 return False
             if is_novoice:
                 if FFMPEG_AVAILABLE:
-                    _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                    fs_flags_nv = ["-movflags", "+faststart"] if v_file.stat().st_size <= 150 * 1024 * 1024 else []
+                    _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", *fs_flags_nv, str(final_mp4)])
                     v_file.unlink(missing_ok=True)
                 else:
                     v_file.replace(final_mp4)
@@ -6141,6 +6157,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                 v_file.unlink(missing_ok=True)
                 return False
 
+            tot_tb = v_file.stat().st_size + a_file.stat().st_size
+            fs_flags_tb = ["-movflags", "+faststart"] if tot_tb <= 150 * 1024 * 1024 else []
             _run_ffmpeg(
                 [
                     "-threads", "2",
@@ -6149,7 +6167,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                     "-c", "copy",
                     "-map", "0:v:0",
                     "-map", "1:a:0",
-                    "-movflags", "+faststart",
+                    *fs_flags_tb,
                     str(final_mp4),
                 ]
             )
@@ -6222,6 +6240,9 @@ def _aria2c_download_stream(
         "--continue=true",
         f"--max-connection-per-server={connections}",
         f"--split={connections}",
+        "--optimize-concurrent-downloads=true",
+        "--stream-piece-selector=inorder",
+        "--disk-cache=32M",
         "--min-split-size=1M",
         "--piece-length=1M",
         "--max-tries=6",
@@ -6410,7 +6431,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                     )
                     if ok_v and v_file.exists():
                         if FFMPEG_AVAILABLE:
-                            _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                            fs_flags = ["-movflags", "+faststart"] if v_file.stat().st_size <= 150 * 1024 * 1024 else []
+                            _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", *fs_flags, str(final_mp4)])
                             v_file.unlink(missing_ok=True)
                         else:
                             v_file.replace(final_mp4)
@@ -6428,8 +6450,10 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                         ok_v, ok_a = fv.result(), fa.result()
                     if ok_v and ok_a and v_file.exists() and a_file.exists():
                         el_dl = max(0.1, time.time() - t0)
-                        tot_mb = (v_file.stat().st_size + a_file.stat().st_size) / (1024 * 1024)
+                        tot_bytes_dl = v_file.stat().st_size + a_file.stat().st_size
+                        tot_mb = tot_bytes_dl / (1024 * 1024)
                         logger.info("⚡ aria2c 16+8 কানেকশন YT ডাউনলোড সম্পন্ন: %.1f MB in %.1fs (%.1f MB/s)", tot_mb, el_dl, tot_mb / el_dl)
+                        fs_flags = ["-movflags", "+faststart"] if tot_bytes_dl <= 150 * 1024 * 1024 else []
                         _run_ffmpeg(
                             [
                                 "-threads", "2",
@@ -6438,7 +6462,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                                 "-c", "copy",
                                 "-map", "0:v:0",
                                 "-map", "1:a:0",
-                                "-movflags", "+faststart",
+                                *fs_flags,
                                 str(final_mp4),
                             ]
                         )
@@ -6457,7 +6481,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                 return False
             if is_novoice:
                 if FFMPEG_AVAILABLE:
-                    _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", "-movflags", "+faststart", str(final_mp4)])
+                    fs_flags_nv = ["-movflags", "+faststart"] if v_file.stat().st_size <= 150 * 1024 * 1024 else []
+                    _run_ffmpeg(["-threads", "2", "-i", str(v_file), "-c:v", "copy", "-an", *fs_flags_nv, str(final_mp4)])
                     v_file.unlink(missing_ok=True)
                 else:
                     v_file.replace(final_mp4)
@@ -6470,6 +6495,8 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                 v_file.unlink(missing_ok=True)
                 return False
 
+            tot_tb = v_file.stat().st_size + a_file.stat().st_size
+            fs_flags_tb = ["-movflags", "+faststart"] if tot_tb <= 150 * 1024 * 1024 else []
             _run_ffmpeg(
                 [
                     "-threads", "2",
@@ -6478,7 +6505,7 @@ def _try_turbo_ytdlp_info_download(info: Optional[dict], extra_opts: dict, use_c
                     "-c", "copy",
                     "-map", "0:v:0",
                     "-map", "1:a:0",
-                    "-movflags", "+faststart",
+                    *fs_flags_tb,
                     str(final_mp4),
                 ]
             )
@@ -10852,7 +10879,7 @@ class _IndependentMTProtoWorker:
         self.sender: Optional["MTProtoSender"] = None
         self.is_independent_key: bool = bool(self.auth_key is not None)
         # ৪ms পেসিং: ৫x512KB পাইপলাইন ও MessagePacker স্বয়ংক্রিয় msg_container ব্যাচিং!
-        self.min_interval: float = 0.004
+        self.min_interval: float = 0.002
         self._next_allowed_ts: float = 0.0
         self._cooldown_until: float = 0.0
         self._pace_lock = asyncio.Lock()
@@ -11273,7 +11300,7 @@ class _ParallelMTProtoUploader:
         total_consumers = min(missing_count, len(active_workers) * slots_per_w)
 
         # প্রতিটি আইটেম (part_idx, prebuilt_tl_req, byte_len, tries) — মেইন থ্রেডে ০ বাইট কপি!
-        work_queue: asyncio.Queue[tuple[int, object, int, int]] = asyncio.Queue(maxsize=96)
+        work_queue: asyncio.Queue[tuple[int, object, int, int]] = asyncio.Queue(maxsize=160)
         retry_deque: collections.deque[tuple[int, object, int, int]] = collections.deque()
         tail_reqs: dict[int, tuple[object, int]] = {}
         done_event = asyncio.Event()
