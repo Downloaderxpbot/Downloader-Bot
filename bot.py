@@ -1702,19 +1702,142 @@ def _clean_cookie_markdown(line: str) -> str:
     return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
 
 
-def _is_netscape_cookie_text(text: str) -> bool:
+def _convert_json_cookies_to_netscape(text: str) -> Optional[str]:
+    """Cookie-Editor JSON (array of objects or {"cookies": [...]}) কে Netscape ফরম্যাটে রূপান্তর করে।"""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    if not (raw.startswith("[") or raw.startswith("{")):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("cookies"), list):
+            parsed = parsed["cookies"]
+        elif "name" in parsed and "value" in parsed:
+            parsed = [parsed]
+        else:
+            return None
+    if not isinstance(parsed, list) or not parsed:
+        return None
+
+    entries: list[dict] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        value = str(item.get("value") or "")
+        dom = str(item.get("domain") or "").strip()
+        if not dom and isinstance(item.get("url"), str):
+            dom = (urlparse(item["url"]).hostname or "").strip()
+        if not (name and dom):
+            continue
+        path = str(item.get("path") or "/").strip() or "/"
+        secure = "TRUE" if bool(item.get("secure")) else "FALSE"
+        http_only = bool(item.get("httpOnly") or item.get("httponly"))
+        exp_raw = item.get("expirationDate", item.get("expires", item.get("expiry", 0)))
+        try:
+            exp_int = int(float(exp_raw or 0))
+        except (TypeError, ValueError):
+            exp_int = 0
+        if exp_int <= 0:
+            exp_int = int(time.time()) + 180 * 86400
+        entries.append(
+            {
+                "domain": dom,
+                "flag": "TRUE" if dom.startswith(".") else "FALSE",
+                "path": path,
+                "secure": secure,
+                "expires": str(exp_int),
+                "name": name,
+                "value": value.replace("\r", "").replace("\n", ""),
+                "http_only": http_only,
+            }
+        )
+    if not entries:
+        return None
+    return _serialize_netscape_cookies(entries)
+
+
+_YT_HEADER_AUTH_KEYS = {
+    "SID", "HSID", "SSID", "APISID", "SAPISID",
+    "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID",
+    "LOGIN_INFO", "VISITOR_INFO1_LIVE", "PREF", "SOCS",
+}
+
+
+def _convert_header_cookies_to_netscape(text: str) -> Optional[str]:
+    """সরাসরি পেস্ট করা 'Cookie: SID=...; HSID=...' বা YT key=value স্ট্রিংকে .youtube.com Netscape-এ রূপান্তর করে।"""
+    raw = (text or "").strip()
+    if not raw or "://" in raw or "\n" in raw.strip():
+        return None
+    if raw.lower().startswith("cookie:"):
+        raw = raw.split(":", 1)[1].strip()
+    if ";" not in raw or "=" not in raw:
+        return None
+    pairs: list[tuple[str, str]] = []
+    for part in raw.split(";"):
+        p = part.strip()
+        if "=" not in p:
+            continue
+        k, v = p.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k and v and " " not in k:
+            pairs.append((k, v))
+    if len(pairs) < 2:
+        return None
+    keys_set = {k for k, _ in pairs}
+    if not (keys_set & _YT_HEADER_AUTH_KEYS):
+        return None
+    exp_str = str(int(time.time()) + 180 * 86400)
+    entries = [
+        {
+            "domain": ".youtube.com",
+            "flag": "TRUE",
+            "path": "/",
+            "secure": "TRUE" if k.startswith("__Secure-") else "FALSE",
+            "expires": exp_str,
+            "name": k,
+            "value": v,
+            "http_only": False,
+        }
+        for k, v in pairs
+    ]
+    return _serialize_netscape_cookies(entries)
+
+
+def _normalize_incoming_cookie_text(text: str) -> Optional[str]:
+    """Netscape, Cookie-Editor JSON, বা Raw Cookie: হেডার — যেকোনোটি পেলে স্ট্যান্ডার্ড Netscape টেক্সটে রূপান্তর করে।"""
+    if not text or not text.strip():
+        return None
     if (
         "# Netscape" in text
         or "# HTTP Cookie File" in text
         or "\tTRUE\t" in text
         or "\tFALSE\t" in text
     ):
-        return True
-    for raw_ln in (text or "").splitlines():
+        return text
+    for raw_ln in text.splitlines():
         ln = _clean_cookie_markdown(raw_ln.strip())
         if NETSCAPE_SPACE_LINE_RE.match(ln):
-            return True
-    return False
+            return text
+    js_conv = _convert_json_cookies_to_netscape(text)
+    if js_conv:
+        return js_conv
+    hdr_conv = _convert_header_cookies_to_netscape(text)
+    if hdr_conv:
+        return hdr_conv
+    return None
+
+
+def _is_netscape_cookie_text(text: str) -> bool:
+    return _normalize_incoming_cookie_text(text) is not None
 
 
 def _parse_netscape_cookies(text: str) -> list[dict]:
@@ -8399,14 +8522,15 @@ async def _safe_status_edit(status_msg, text: str, parse_mode: Optional[str] = "
             logger.warning("Status edit warning: %s", te)
 
 
-async def _apply_incoming_cookie_text(raw_cookie_text: str, status_msg) -> None:
-    """নতুন Netscape কুকিজ টেক্সট আগের সব ডোমেইনের কুকিজের সাথে মার্জ করে সেভ ও যাচাই করে।"""
+async def _apply_incoming_cookie_text(raw_cookie_text: str, status_msg, delete_user_msg=None) -> None:
+    """নতুন কুকিজ (Netscape / JSON / Header) আগের সব ডোমেইনের কুকিজের সাথে মার্জ করে সেভ, ইউজার মেসেজ ডিলিট ও যাচাই করে।"""
     global YOUTUBE_COOKIES_EXPIRED
-    parsed_new = _parse_netscape_cookies(raw_cookie_text)
+    norm_cookie_text = _normalize_incoming_cookie_text(raw_cookie_text) or raw_cookie_text
+    parsed_new = _parse_netscape_cookies(norm_cookie_text)
     if not parsed_new:
         await _safe_status_edit(
             status_msg,
-            "⚠️ কোনো বৈধ কুকিজ লাইন পাওয়া যায়নি! অনুগ্রহ করে Cookie-Editor → Export → Netscape ফরম্যাটে এক্সপোর্ট করে পাঠান।",
+            "⚠️ কোনো বৈধ কুকিজ লাইন পাওয়া যায়নি! অনুগ্রহ করে Cookie-Editor → Export → Netscape বা JSON ফরম্যাটে এক্সপোর্ট করে পাঠান।",
             parse_mode=None,
         )
         return
@@ -8416,12 +8540,17 @@ async def _apply_incoming_cookie_text(raw_cookie_text: str, status_msg) -> None:
         with contextlib.suppress(Exception):
             existing_raw = COOKIES_RUNTIME_PATH.read_text(encoding="utf-8", errors="ignore")
 
-    merged = _merge_netscape_cookies(existing_raw, raw_cookie_text)
-    if "youtube.com" in raw_cookie_text.lower() or "google.com" in raw_cookie_text.lower():
+    merged = _merge_netscape_cookies(existing_raw, norm_cookie_text)
+    if "youtube.com" in norm_cookie_text.lower() or "google.com" in norm_cookie_text.lower():
         YOUTUBE_COOKIES_EXPIRED = False
 
     loop = asyncio.get_running_loop()
     render_synced = await loop.run_in_executor(None, _save_and_sync_cookies, merged, True)
+
+    # কুকিজ সেট হওয়া মাত্রই নিরাপত্তার জন্য চ্যাট থেকে ইউজারের পাঠানো কুকি মেসেজটি সাথে সাথে ডিলিট করা
+    if delete_user_msg is not None:
+        with contextlib.suppress(TelegramError):
+            await delete_user_msg.delete()
 
     incoming_domains = {
         _host_base_domain(c["domain"]) for c in parsed_new if c.get("domain")
@@ -8468,7 +8597,7 @@ async def _apply_incoming_cookie_text(raw_cookie_text: str, status_msg) -> None:
     if uploaded_status:
         msg += "\n📊 <b>মেয়াদ ও স্ট্যাটাস:</b>\n" + "\n".join(uploaded_status)
 
-    if "youtube.com" in raw_cookie_text.lower() or "google.com" in raw_cookie_text.lower():
+    if "youtube.com" in norm_cookie_text.lower() or "google.com" in norm_cookie_text.lower():
         await _safe_status_edit(status_msg, msg + "\n🔍 YouTube কুকিজ যাচাই করা হচ্ছে... ⏳", parse_mode="HTML")
         try:
             test_info = await loop.run_in_executor(
@@ -8537,40 +8666,50 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await apicourse_cmd(update, context)
         return
 
-    # ওনার সরাসরি চ্যাটে Netscape কুকিজ টেক্সট পেস্ট করলে কুকিজ সেভ করে ইউজারের কুকি টেক্সট মেসেজটি সাথে সাথে ডিলিট করে দেওয়া!
-    if user and (not OWNER_ID or str(user.id) == str(OWNER_ID)) and _is_netscape_cookie_text(msg_text):
+    # ওনার সরাসরি চ্যাটে কুকিজ (Netscape / JSON / Cookie Header) পেস্ট করলে কুকিজ সেভ করে ইউজারের কুকি টেক্সট মেসেজটি সাথে সাথে ডিলিট করে দেওয়া!
+    norm_pasted_cookie = _normalize_incoming_cookie_text(msg_text) if (user and (not OWNER_ID or str(user.id) == str(OWNER_ID))) else None
+    if norm_pasted_cookie is not None:
+        is_structured_cookie = (norm_pasted_cookie != msg_text)
+        # কমেন্ট, ট্যাব-যুক্ত ও স্পেস-যুক্ত কুকিজ লাইন বাদ দিয়ে আসল ভিডিও লিংক আছে কিনা আগে দেখা
+        if is_structured_cookie:
+            urls = []
+        else:
+            non_cookie_lines = []
+            for ln in msg_text.splitlines():
+                s = _clean_cookie_markdown(ln.strip())
+                if not s or s.startswith("#") or "\tTRUE\t" in s or "\tFALSE\t" in s or NETSCAPE_SPACE_LINE_RE.match(s):
+                    continue
+                non_cookie_lines.append(s)
+            urls = [
+                u for u in URL_REGEX.findall("\n".join(non_cookie_lines))
+                if "curl.haxx.se" not in u.lower()
+            ]
+
         cookie_status = None
         with contextlib.suppress(TelegramError):
             cookie_status = await context.bot.send_message(chat_id, "পেস্ট করা কুকিজ প্রসেস ও যাচাই করা হচ্ছে... ⏳")
         try:
             if cookie_status is not None:
-                await _apply_incoming_cookie_text(msg_text, cookie_status)
+                await _apply_incoming_cookie_text(
+                    norm_pasted_cookie,
+                    cookie_status,
+                    delete_user_msg=(update.message if not urls else None),
+                )
             else:
                 merged_only = _merge_netscape_cookies(
                     COOKIES_RUNTIME_PATH.read_text(encoding="utf-8", errors="ignore") if COOKIES_RUNTIME_PATH.exists() else "",
-                    msg_text,
+                    norm_pasted_cookie,
                 )
                 await asyncio.get_running_loop().run_in_executor(None, _save_and_sync_cookies, merged_only, True)
+                if not urls:
+                    with contextlib.suppress(TelegramError):
+                        await update.message.delete()
         except Exception as e:
             logger.exception("Pasted cookies save error: %s", e)
             if cookie_status is not None:
                 await _safe_status_edit(cookie_status, f"❌ কুকিজ সংরক্ষণে ত্রুটি: {e}", parse_mode=None)
 
-        # কমেন্ট, ট্যাব-যুক্ত ও স্পেস-যুক্ত কুকিজ লাইন বাদ দিয়ে আসল ভিডিও লিংক আছে কিনা দেখা
-        non_cookie_lines = []
-        for ln in msg_text.splitlines():
-            s = _clean_cookie_markdown(ln.strip())
-            if not s or s.startswith("#") or "\tTRUE\t" in s or "\tFALSE\t" in s or NETSCAPE_SPACE_LINE_RE.match(s):
-                continue
-            non_cookie_lines.append(s)
-        urls = [
-            u for u in URL_REGEX.findall("\n".join(non_cookie_lines))
-            if "curl.haxx.se" not in u.lower()
-        ]
-        # শুধুমাত্র খাঁটি কুকিজ পেস্ট হলে ইউজারের কুকি টেক্সট মেসেজটি ডিলিট করা (যাতে ভিডিও লিংক মেসেজ কখনো না মোছে)
         if not urls:
-            with contextlib.suppress(TelegramError):
-                await update.message.delete()
             return
     else:
         urls = URL_REGEX.findall(msg_text)
@@ -12159,6 +12298,14 @@ async def cookies_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     global ACTIVE_COOKIES_FILE, YOUTUBE_COOKIES_EXPIRED
+    raw_msg_txt = (update.message.text or "").strip() if update.message else ""
+    if raw_msg_txt and "\n" in raw_msg_txt:
+        after_cmd = raw_msg_txt.split(None, 1)[1] if len(raw_msg_txt.split(None, 1)) > 1 else ""
+        norm_c = _normalize_incoming_cookie_text(after_cmd)
+        if norm_c is not None:
+            st_m = await context.bot.send_message(update.effective_chat.id, "পেস্ট করা কুকিজ প্রসেস ও যাচাই করা হচ্ছে... ⏳")
+            await _apply_incoming_cookie_text(norm_c, st_m, delete_user_msg=update.message)
+            return
     args = context.args or []
     if args and args[0].strip().lower() in ("renew", "refresh"):
         ok = await asyncio.get_running_loop().run_in_executor(None, _try_renew_aylo_tokens, True)
@@ -12224,8 +12371,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     file_name = (doc.file_name or "").lower()
-    if not file_name.endswith(".txt"):
-        await update.message.reply_text("দয়া করে একটি .txt কুকিজ ফাইল পাঠান (যেমন <code>cookies.txt</code>)।", parse_mode="HTML")
+    if not file_name.endswith((".txt", ".json")):
+        await update.message.reply_text("দয়া করে একটি .txt বা .json কুকিজ ফাইল পাঠান (যেমন <code>cookies.txt</code> বা <code>cookies.json</code>)।", parse_mode="HTML")
         return
 
     status_msg = await context.bot.send_message(update.effective_chat.id, "কুকিজ ফাইল প্রসেস ও যাচাই করা হচ্ছে... ⏳")
@@ -12245,9 +12392,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             return
 
-        await _apply_incoming_cookie_text(content, status_msg)
-        with contextlib.suppress(TelegramError):
-            await update.message.delete()
+        await _apply_incoming_cookie_text(content, status_msg, delete_user_msg=update.message)
     except Exception as e:
         logger.exception("Error saving uploaded cookies: %s", e)
         await _safe_status_edit(status_msg, f"❌ কুকিজ সংরক্ষণে ত্রুটি: {e}", parse_mode=None)
